@@ -6,6 +6,7 @@ import requests
 RESULT_JSON = "ChatExport_2026-04-22/result.json"
 LM_STUDIO_URL = "http://192.168.2.107:1234"
 LIMIT = int(os.getenv("LIMIT", "5"))
+MODEL = os.getenv("MODEL", "meta-llama-3.1-8b-instruct")
 MAX_RETRIES = 2
 
 TEMP_DIR = "temp"
@@ -76,16 +77,16 @@ def save_securities_db(db):
     save_json(DB_FILE, db)
 
 
-def validate_securities(securities):
+def validate_securities(securities, message_id):
     errors = []
     for sec in securities:
         ticker = clean_ticker(sec.get("тикер"))
         if not ticker:
-            errors.append(f"Пустой тикер")
+            errors.append(f"MSG {message_id}: Пустой тикер")
         if sec.get("целевая_цена") is None:
-            errors.append(f"У {ticker}: не указана целевая цена")
+            errors.append(f"MSG {message_id}: У {ticker} не указана целевая цена")
         if not sec.get("синонимы"):
-            errors.append(f"У {ticker}: нет синонимов")
+            errors.append(f"MSG {message_id}: У {ticker} нет синонимов")
     return errors
 
 
@@ -133,14 +134,14 @@ def add_securities_to_db(db, securities, message_id, date):
     return db
 
 
-def analyze_message(message_text, prompt_template, retry_count=0):
-    prompt = prompt_template.format(message_json=json.dumps(message_text, ensure_ascii=False, indent=2))
+def analyze_message(message_text, prompt_template, message_id, retry_count=0):
+    prompt = prompt_template.replace("__MESSAGE_JSON__", json.dumps(message_text, ensure_ascii=False))
 
     payload = {
-        "model": "qwen2.5-coder-7b-instruct",
+        "model": MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.1,
-        "max_tokens": 2000,
+        "max_tokens": 1000,
         "stream": False
     }
 
@@ -162,17 +163,17 @@ def analyze_message(message_text, prompt_template, retry_count=0):
 
         securities = json.loads(content)
 
-        errors = validate_securities(securities)
+        errors = validate_securities(securities, message_id)
         if errors and retry_count < MAX_RETRIES:
             print(f"  Validation errors: {errors}")
             retry_prompt = load_prompt(retry_errors="\n".join(errors))
-            return analyze_message(message_text, retry_prompt, retry_count + 1)
+            return analyze_message(message_text, retry_prompt, message_id, retry_count + 1)
 
         return securities
     except Exception as e:
         print(f"Parse error: {e}")
         if retry_count < MAX_RETRIES:
-            return analyze_message(message_text, load_prompt(retry_errors=str(e)), retry_count + 1)
+            return analyze_message(message_text, load_prompt(retry_errors=str(e)), message_id, retry_count + 1)
         pass
 
     return []
@@ -209,7 +210,7 @@ def main():
         prompt_template = load_prompt(identified_tickers)
 
         try:
-            analyzed = analyze_message(message_text, prompt_template)
+            analyzed = analyze_message(message_text, prompt_template, msg_id)
             sent_to_ai += 1
 
             results.append({
