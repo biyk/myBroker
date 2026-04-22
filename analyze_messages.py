@@ -5,13 +5,23 @@ import requests
 
 RESULT_JSON = "ChatExport_2026-04-22/result.json"
 LM_STUDIO_URL = "http://192.168.2.107:1234"
+
+env_file = os.path.join(os.path.dirname(__file__), ".env")
+if os.path.exists(env_file):
+    with open(env_file) as f:
+        for line in f:
+            line = line.strip()
+            if line and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ[k] = v
+
 LIMIT = int(os.getenv("LIMIT", "5"))
 MODEL = os.getenv("MODEL", "meta-llama-3.1-8b-instruct")
 MAX_RETRIES = 2
 
 TEMP_DIR = "temp"
-DB_FILE = os.path.join(TEMP_DIR, "securities_db.json")
-PROCESSED_FILE = os.path.join(TEMP_DIR, "processed_ids.json")
+DB_FILE = "securities_db.json"
+PROCESSED_FILE = "processed_ids.json"
 
 
 def load_json(filepath):
