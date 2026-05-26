@@ -21,6 +21,7 @@ load_env()
 TOKEN = os.getenv("BOT_TOKEN")
 TARGET_USERNAME = os.getenv("TARGET_USERNAME", "biyk_im")
 PROXY = os.getenv("PROXY")
+MARK_READ = os.getenv("MARK_READ", "0")
 
 if not TOKEN:
     print("Error: BOT_TOKEN not set in .env")
@@ -39,10 +40,21 @@ if not data.get("ok") or not data.get("result"):
     print("No messages found.")
     exit(0)
 
+max_update_id = 0
 for update in data["result"]:
+    update_id = update.get("update_id", 0)
+    if update_id > max_update_id:
+        max_update_id = update_id
     if "message" not in update:
         continue
     msg = update["message"]
     user = msg.get("from", {})
     if user.get("username", "").lower() == TARGET_USERNAME.lower():
         print(json.dumps(msg, indent=2, ensure_ascii=False))
+
+if MARK_READ == "1" and max_update_id > 0:
+    requests.get(
+        f"{API_URL}/getUpdates",
+        params={"offset": max_update_id + 1},
+        timeout=15, proxies=proxies
+    )

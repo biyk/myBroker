@@ -19,29 +19,29 @@
 ## Правила
 
 - **Таргет** — цена, указанная в сообщении (целевая цена)
-- **Дата** — +1 год от даты оригинального сообщения (из `forward_date` или `date`)
-- **СтопЛосс** — 90% от текущей цены (полученной через MOEX ISS API)
+- **Дата** — если в сообщении указан «Срок идеи» (например «1 месяц», «3 месяца»), то прибавить его к дате публикации (`forward_date` или `date`); если не указан — +1 год
+- **СтопЛосс** — если в сообщении уже указан стоп-лосс, использовать его; если нет — 90% от текущей цены
 - **Текущая цена** — запрашивается через `iss.moex.com` по тикеру
 - Если инструмент не найден в `INSTRUMENT_MAP` — пропустить
 - Если MOEX не отвечает — вывести `N/A`
 
-## MOEX ISS API
+## Получение цены
 
-Получение данных по тикеру:
+`get_moex_data.py` — координатор, перебирающий источники по порядку до первого успешного:
+
+| # | Файл | Что делает |
+|---|------|------------|
+| 1 | `moex/get_data_direct.py` | MOEX ISS — curl, без прокси |
+| 2 | `moex/get_data_proxy.py` | MOEX ISS — curl + socks5 |
+| 3 | `moex/get_data_requests.py` | MOEX ISS — Python requests, без прокси |
+| 4 | `moex/get_data_requests_proxy.py` | MOEX ISS — Python requests + socks5 |
+| 5 | `moex/get_data_yahoo.py` | Yahoo Finance {TICKER}.ME (stale для РФ, работает для non-RU) |
+
+Каждый файл самодостаточен и выводит одинаковый формат: Тикер, Текущая цена, Листинг TQBR, Самая ранняя.
 
 ```bash
-$env:PYTHONIOENCODING='utf-8'; python get_moex_data.py ТИКЕР
+$env:PYTHONIOENCODING='utf-8'; python get_moex_data.py TATN
 ```
-
-Эндпоинты:
-
-| Данные | URL |
-|--------|-----|
-| Текущая цена | `iss.moex.com/iss/engines/stock/markets/shares/securities/{TICKER}.json?iss.meta=off&iss.only=marketdata&marketdata.columns=SECID,BOARDID,LAST` |
-| Листинг (дата начала торгов) | `iss.moex.com/iss/securities/{TICKER}.json?iss.meta=off&iss.only=boards&boards.columns=boardid,listed_from,history_from,is_primary` |
-
-- **Текущая цена** — `LAST` из `marketdata` для доски `TQBR`
-- **Листинг** — `listed_from` для доски `TQBR` (основной режим), `earliest` — минимальная дата по всем доскам
 
 ## Команда запуска
 
