@@ -16,7 +16,13 @@ $env:PYTHONIOENCODING='utf-8'; python get_messages.py
 
 0. **Bond check** — if message text mentions «облигация» or «облигации» → print specific bond tickers/ISINs (e.g. `SU26235RMFS0`) mentioned in the message text, stop
 1. **Digest handling** — never skip digest/news messages; extract each ticker mentioned and process per rules below
-2. **Portfolio check** — `instruments.py`: `in_portfolio(ticker)` → `INSTRUMENT_MAP[ticker]` → broker.txt name lookup
+2. **Portfolio check** — `instruments.py`: `in_portfolio(ticker)` checks BOTH `INSTRUMENT_MAP` (ticker → name) AND broker.txt (name must exist). Always use `in_portfolio()` function, not just check instruments.py
+
+## Reminder
+- Ticker in INSTRUMENT_MAP ≠ in portfolio. Must also exist in broker.txt
+- Use `instruments.py` in_portfolio() to verify, it does both checks
+- For each analyzed ticker: also update TARGETS/TARGET_<TICKER>.lua with target and stop-loss lines (create from TARGET_SBER.lua if not exists, but remove old lines first — only add current target and stop-loss)
+- Max 10 lines in TARGETS files — warn if exceeded
 3. If **not in portfolio** → `ОТСУТСТВУЕТ В ПОРТФЕЛЕ`, stop
 4. If **in portfolio** → get current price via `get_moex_data.py TICKER`
 5. Compute target: from message if specified; else if message mentions an upside % (e.g. «+12%», «апсайд 12%») → target = current_price × (1 + upside%/100) for long, target = current_price × (1 − upside%/100) for short
@@ -62,7 +68,8 @@ $env:PYTHONIOENCODING='utf-8'; python get_messages.py
 | `get_moex_data.py` | MOEX price coordinator with 5-source fallback chain |
 | `analyze_attachments.py` | Sends photo/PDF to LM Studio (`qwen/qwen3.6-35b-a3b`) for description |
 | `.env` | BOT_TOKEN, PROXY, MARK_READ (gitignored) |
-| `attachments/` | Cached LM Studio descriptions by file_unique_id (gitignored) |
+| `attachments/` | Cached LM Studio descriptions by file_unique_id (gitignored)
+| `TARGETS/` | Target/stop lines per ticker (TARGET_<TICKER>.lua) |
 
 ## Tips
 
@@ -71,3 +78,5 @@ $env:PYTHONIOENCODING='utf-8'; python get_messages.py
 - Run with `$env:PYTHONIOENCODING='utf-8'` prefix on every Python command
 - Forward date = `forward_date` or `date` field in JSON; срок идеи ranges use the max (e.g. "3-4 недели" = 4 weeks)
 - "горизонте 12 месяцев" in text = +12 months
+- For each analyzed ticker: update TARGETS/TARGET_<TICKER>.lua (create from TARGET_SBER.lua if not exists, remove old lines first, only add current target and stop-loss; if line already exists with same level, skip adding)
+- Max 10 lines in TARGETS files — warn if exceeded
