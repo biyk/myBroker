@@ -17,8 +17,8 @@ def load_env():
             os.environ[key.strip()] = val.strip().strip('"').strip("'")
 
 load_env()
-PROXY = os.getenv("PROXY")
-proxies = {"http": PROXY, "https": PROXY} if PROXY else {}
+
+# MOEX — без прокси (локальный доступ)
 
 if len(sys.argv) < 2:
     print("Usage: python get_moex_data.py TICKER")
@@ -29,7 +29,7 @@ ticker = sys.argv[1].upper()
 # Current price
 url1 = f"https://iss.moex.com/iss/engines/stock/markets/shares/securities/{ticker}.json"
 params1 = {"iss.meta": "off", "iss.only": "marketdata", "marketdata.columns": "SECID,BOARDID,LAST"}
-r1 = requests.get(url1, params=params1, proxies=proxies, timeout=15)
+r1 = requests.get(url1, params=params1, timeout=15)
 price = None
 if r1.ok:
     data = r1.json()
@@ -43,10 +43,9 @@ if r1.ok:
                 price = row[2]
                 break
 
-# Listing date
 url2 = f"https://iss.moex.com/iss/securities/{ticker}.json"
 params2 = {"iss.meta": "off", "iss.only": "boards", "boards.columns": "boardid,listed_from,history_from,is_primary"}
-r2 = requests.get(url2, params=params2, proxies=proxies, timeout=15)
+r2 = requests.get(url2, params=params2, timeout=15)
 primary_date = None
 earliest = None
 if r2.ok:
