@@ -1,0 +1,69 @@
+import os
+
+def load_broker_tickers(path="broker.txt"):
+    if not os.path.exists(path):
+        return set()
+    names = set()
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("\tИнструмент"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                names.add(parts[1].strip().lower())
+    return names
+
+INSTRUMENT_MAP = {
+    "TATN":   "Татнфт 3ао",
+    "TATNP":  "Татнфт 3ап",
+    "SBER":   "Сбербанк",
+    "SBERP":  "Сбербанк-п",
+    "PHOR":   "ФосАгро ао",
+    "ROSN":   "Роснефть",
+    "T":      "Т-Техно ао",
+    "MRKU":   "Россети Ур",
+    "ARTG":   "iАРТГЕН ао",
+    "MOEX":   "МосБиржа",
+    "GMKN":   "ГМКНорНик",
+    "PLZL":   "Полюс",
+    "AKRN":   "Акрон",
+    "IRAO":   "ИнтерРАОао",
+    "YDEX":   "ЯНДЕКС",
+    "CIAN":   "iЦиан",
+    "SNGSP":  "Сургнфгз-п",
+    "RUAL":   "РУСАЛ ао",
+    "ELFV":   "ЭЛ5Энер ао",
+    "LSNG":   "РСетиЛЭ",
+    "LSNGP":  "РСетиЛЭ",
+    "AGRO":   "Русагро",
+    "MRKP":   "РСетиМР ао",
+    "MSNG":   "+МосЭнерго",
+    "HEAD":   "Хэдхантер",
+    "TGKA":   "ТГК-1",
+    "RTKMP":  "Ростел -ап",
+    "OZON":   "Озон",
+    "RENI":   "Ренессанс",
+    "ASTR":   "Группа Астра",
+    "GEMC":   "Юнайтед Медикал Груп",
+    "X5":     "ИКС 5",
+    "MDMG":   "МД Медикал",
+    "TRNFP":  "Транснефть-п",
+    "BELU":   "НоваБев Групп",
+    "ENPG":   "Эн+ Груп",
+    "AFKS":   "АФК Система",
+    "HYDR":   "РусГидро",
+    "LEAS":   "Европлан",
+    "DELI":   "Делимобиль",
+    "DATA":   "Аренадата",
+    "ALRS":   "АЛРОСА",
+    "POSI":   "Positive Technologies",
+}
+
+def in_portfolio(ticker, broker_names=None):
+    if broker_names is None:
+        broker_names = load_broker_tickers()
+    name = INSTRUMENT_MAP.get(ticker.upper())
+    if not name:
+        return False
+    return name.lower() in broker_names

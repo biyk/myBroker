@@ -1,10 +1,30 @@
-# Правила работы
+# AGENTS.md
 
-- **НЕ КОММИТИТЬ** без явного разрешения пользователя!
+## No commit without permission
 
-# Формат вывода инструментов
+## Architecture
 
-При парсинге сообщений от @biyk_im используй следующий формат для каждого инструмента:
+Telegram bot that receives forwarded trade signals (`@biyk_im`), extracts ticker/price/stop/date, checks portfolio (`broker.txt`), fetches current MOEX price, and outputs formatted analysis.
+
+## Command to fetch new messages
+
+```powershell
+$env:PYTHONIOENCODING='utf-8'; python get_messages.py
+```
+
+## Analysis order (per signal)
+
+0. **Bond check** — if message text mentions «облигация» or «облигации» → print specific bond tickers/ISINs (e.g. `SU26235RMFS0`) mentioned in the message text, stop
+1. **Digest handling** — never skip digest/news messages; extract each ticker mentioned and process per rules below
+2. **Portfolio check** — `instruments.py`: `in_portfolio(ticker)` → `INSTRUMENT_MAP[ticker]` → broker.txt name lookup
+3. If **not in portfolio** → `ОТСУТСТВУЕТ В ПОРТФЕЛЕ`, stop
+4. If **in portfolio** → get current price via `get_moex_data.py TICKER`
+5. Compute target: from message if specified; else if message mentions an upside % (e.g. «+12%», «апсайд 12%») → target = current_price × (1 + upside%/100) for long, target = current_price × (1 − upside%/100) for short
+6. Compute stop-loss (from message, or 90% of current price)
+7. Compute target date (forward_date + срок идеи, or +1 year)
+8. If date < today → `ИДЕЯ ПРОСРОЧЕНА!` + status icon `(✓)` / `(✗)` / `(?)`
+
+## Output format
 
 ```
 ==================================================
@@ -16,39 +36,38 @@
 ==================================================
 ```
 
-## Правила
+- For short ideas: target < price, stop > price. Status icons work the same.
 
-- **Таргет** — цена, указанная в сообщении (целевая цена)
-- **Дата** — если в сообщении указан «Срок идеи» (например «1 месяц», «3 месяца»), то прибавить его к дате публикации (`forward_date` или `date`); если не указан — +1 год
-- **СтопЛосс** — если в сообщении уже указан стоп-лосс, использовать его; если нет — 90% от текущей цены
-- **Текущая цена** — запрашивается через `iss.moex.com` по тикеру
-- Если инструмент не найден в `INSTRUMENT_MAP` — пропустить
-- Если MOEX не отвечает — вывести `N/A`
+## MOEX price fetching
 
-## Получение цены
+`get_moex_data.py TICKER` — coordinator trying sources in order:
 
-`get_moex_data.py` — координатор, перебирающий источники по порядку до первого успешного:
+| Source | Method |
+|--------|--------|
+| `moex/get_data_direct.py` | curl, no proxy (fails — direct timeout) |
+| `moex/get_data_proxy.py` | curl + socks5 **← usually works** |
+| `moex/get_data_requests.py` | Python requests, no proxy (timeout) |
+| `moex/get_data_requests_proxy.py` | Python requests + socks5 (SSL issues) |
+| `moex/get_data_yahoo.py` | Yahoo Finance (stale RF data) |
 
-| # | Файл | Что делает |
-|---|------|------------|
-| 1 | `moex/get_data_direct.py` | MOEX ISS — curl, без прокси |
-| 2 | `moex/get_data_proxy.py` | MOEX ISS — curl + socks5 |
-| 3 | `moex/get_data_requests.py` | MOEX ISS — Python requests, без прокси |
-| 4 | `moex/get_data_requests_proxy.py` | MOEX ISS — Python requests + socks5 |
-| 5 | `moex/get_data_yahoo.py` | Yahoo Finance {TICKER}.ME (stale для РФ, работает для non-RU) |
+**MOEX ISS is only reachable via SOCKS5 proxy** (`192.168.2.136:1080` from `.env`).
 
-Каждый файл самодостаточен и выводит одинаковый формат: Тикер, Текущая цена, Листинг TQBR, Самая ранняя.
+## Key files
 
-```bash
-$env:PYTHONIOENCODING='utf-8'; python get_moex_data.py TATN
-```
+| File | Purpose |
+|------|---------|
+| `instruments.py` | `INSTRUMENT_MAP` (MOEX ticker → broker.txt name), `in_portfolio()` |
+| `broker.txt` | Portfolio holdings (tab-separated: №, name, type, % assets) |
+| `get_messages.py` | Fetches forwarded messages; respects `MARK_READ` env var |
+| `get_moex_data.py` | MOEX price coordinator with 5-source fallback chain |
+| `analyze_attachments.py` | Sends photo/PDF to LM Studio (`qwen/qwen3.6-35b-a3b`) for description |
+| `.env` | BOT_TOKEN, PROXY, MARK_READ (gitignored) |
+| `attachments/` | Cached LM Studio descriptions by file_unique_id (gitignored) |
 
-## Команда запуска
+## Tips
 
-При сообщении в чате **"запусти анализ"** выполнить:
-
-```bash
-$env:PYTHONIOENCODING='utf-8'; python get_messages.py
-```
-
-Затем проанализировать вывод и дать ответ пользователю согласно формату выше.
+- Unknown ticker? Search web for `"{company_name} MOEX ticker"`, then try via `get_moex_data.py TICKER`
+- To find a ticker quickly: try guesses through `python moex/get_data_proxy.py GUESS`
+- Run with `$env:PYTHONIOENCODING='utf-8'` prefix on every Python command
+- Forward date = `forward_date` or `date` field in JSON; срок идеи ranges use the max (e.g. "3-4 недели" = 4 weeks)
+- "горизонте 12 месяцев" in text = +12 months
