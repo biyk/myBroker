@@ -27,7 +27,6 @@ if not TOKEN:
     exit(1)
 
 API_URL = f"https://api.telegram.org/bot{TOKEN}"
-
 proxies = {"http": PROXY, "https": PROXY} if PROXY else {}
 
 r = requests.get(f"{API_URL}/getUpdates", timeout=15, proxies=proxies)
