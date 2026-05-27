@@ -8,6 +8,8 @@
 local Levels = {
     { level = 3000, color = RGB(0, 200, 0),    date_start = 20260527, date_end = 20270519 },
     { level = 3603, color = RGB(0, 200, 0),    date_start = 20260527, date_end = 20270519 },
+    { level = 2569.5, color = RGB(0, 200, 0),  date_start = 20260527, date_end = 20260624 },
+    { level = 2320.3, color = RGB(255, 0, 0),  date_start = 20260527, date_end = 20260624 },
     { level = 2199.15, color = RGB(255, 0, 0), date_start = 20260527, date_end = 20270519 },
     -- Примеры дополнительных линий:
     -- { level = 300.0, color = RGB(0, 0, 255) },  -- без ограничений по дате
