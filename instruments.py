@@ -41,6 +41,7 @@ INSTRUMENT_MAP = {
     "MSNG":   "+МосЭнерго",
     "HEAD":   "Хэдхантер",
     "TGKA":   "ТГК-1",
+    "RTKM":   "Ростелеком",
     "RTKMP":  "Ростел -ап",
     "OZON":   "Озон",
     "RENI":   "Ренессанс",
@@ -51,6 +52,7 @@ INSTRUMENT_MAP = {
     "TRNFP":  "Транснефть-п",
     "BELU":   "НоваБев Групп",
     "ENPG":   "Эн+ Груп",
+    "GAZP":   "Газпром",
     "AFKS":   "АФК Система",
     "HYDR":   "РусГидро",
     "LEAS":   "Европлан",
@@ -58,6 +60,15 @@ INSTRUMENT_MAP = {
     "DATA":   "Аренадата",
     "ALRS":   "АЛРОСА",
     "POSI":   "Positive Technologies",
+    "NVTK":   "НОВАТЭК",
+    "CBOM":   "МКБ",
+    "VTBR":   "Банк ВТБ",
+    "VKCO":   "ВК",
+    "MGNT":   "Магнит",
+    "MTSS":   "МТС",
+    "FIXR":   "Фикс Прайс",
+    "MBNK":   "МТС Банк",
+    "DOMRF":  "ДОМ.РФ",
 }
 
 def in_portfolio(ticker, broker_names=None):
