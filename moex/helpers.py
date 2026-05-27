@@ -46,28 +46,6 @@ def extract_price(data):
             return row[2]
     return None
 
-def extract_listing(data):
-    primary_date = None
-    earliest = None
-    if not data:
-        return None, None
-    for row in data.get("boards", {}).get("data", []):
-        board = row[0]
-        listed = row[1]
-        history = row[2]
-        is_primary = row[3]
-        if (board == "TQBR" or is_primary == 1) and listed:
-            primary_date = listed
-        if listed and (earliest is None or listed < earliest):
-            earliest = listed
-        if history and (earliest is None or history < earliest):
-            earliest = history
-    return primary_date, earliest
-
-def print_result(ticker, price, primary_date, earliest):
+def print_result(ticker, price):
     print(f"Тикер: {ticker}")
     print(f"Текущая цена: {price}₽" if price else "Текущая цена: N/A")
-    if primary_date:
-        print(f"Листинг TQBR: {primary_date}")
-    if earliest:
-        print(f"Самая ранняя (все доски): {earliest}")

@@ -40,21 +40,23 @@ if not data.get("ok") or not data.get("result"):
     print("No messages found.")
     exit(0)
 
-max_update_id = 0
+found = False
 for update in data["result"]:
     update_id = update.get("update_id", 0)
-    if update_id > max_update_id:
-        max_update_id = update_id
     if "message" not in update:
         continue
     msg = update["message"]
     user = msg.get("from", {})
     if user.get("username", "").lower() == TARGET_USERNAME.lower():
         print(json.dumps(msg, indent=2, ensure_ascii=False))
+        found = True
+        if MARK_READ == "1":
+            requests.get(
+                f"{API_URL}/getUpdates",
+                params={"offset": update_id + 1},
+                timeout=15, proxies=proxies
+            )
+        break
 
-if MARK_READ == "1" and max_update_id > 0:
-    requests.get(
-        f"{API_URL}/getUpdates",
-        params={"offset": max_update_id + 1},
-        timeout=15, proxies=proxies
-    )
+if not found:
+    print("No messages found.")

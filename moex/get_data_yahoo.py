@@ -32,4 +32,4 @@ if result.returncode == 0 and result.stdout.strip():
     except (json.JSONDecodeError, IndexError, TypeError):
         pass
 
-print_result(ticker, price, None, None)
+print_result(ticker, price)
