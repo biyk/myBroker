@@ -50,6 +50,7 @@ $env:PYTHONIOENCODING='utf-8'; python get_messages.py
 9. **Update TARGETS** — для ВСЕХ тикеров, даже не в портфеле (создать TARGET_<TICKER>.lua, добавить target и stop-loss)
    - **Long**: target — зелёный, стоплосс — красный
    - **Short**: target — красный, стоплосс — зелёный
+10. **date_start rule**: `date_start` = forward_date сообщения (формат YYYYMMDD). Если forward_date равна сегодняшней дате → вычесть один день (поставить вчерашнюю).
 
 ## Output format
 
