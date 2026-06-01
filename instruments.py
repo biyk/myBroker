@@ -69,6 +69,16 @@ INSTRUMENT_MAP = {
     "FIXR":   "Фикс Прайс",
     "MBNK":   "МТС Банк",
     "DOMRF":  "ДОМ.РФ",
+    "SIBN":   "Газпром нефть",
+    "SVCB":   "Совкомбанк",
+    "VSEH":   "ВсеИнструменты.ру",
+    "AFLT":   "Аэрофлот",
+    "CHMF":   "Северсталь",
+    "NLMK":   "НЛМК ао",
+    "MAGN":   "ММК",
+    "MTLR":   "Мечел ао",
+    "MTLRP":  "Мечел-п",
+    "RASP":   "Распадская",
 }
 
 def in_portfolio(ticker, broker_names=None):
