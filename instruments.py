@@ -79,6 +79,9 @@ INSTRUMENT_MAP = {
     "MTLR":   "Мечел ао",
     "MTLRP":  "Мечел-п",
     "RASP":   "Распадская",
+    "FEES":   "Россети ФСК ЕЭС",
+    "NMTP":   "НМТП ао",
+    "GLRX":   "Глоракс ао",
 }
 
 def in_portfolio(ticker, broker_names=None):

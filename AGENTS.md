@@ -2,106 +2,83 @@
 
 ## No commit without permission
 
-## 📌 ЖЁСТКОЕ ПРАВИЛО: ПОСЛЕ КОМАНДЫ «ЗАПУСТИ АНАЛИЗ» / «АНАЛИЗ» НИКОГДА НЕ СПРАШИВАТЬ РАЗРЕШЕНИЯ
+## ЖЁСТКОЕ ПРАВИЛО: после «запусти анализ» / «анализ» — полный автомат, без вопросов
 
-После любой команды «запусти анализ» (или «анализ») я ОБЯЗАН:
-1. Выполнить `get_messages.py`
-2. Извлечь все тикеры из сообщения
-3. **НЕ СПРАШИВАЯ пользователя** — сразу для КАЖДОГО тикера: проверить портфель → получить цену → вычислить таргет/стоп/дату → вывести плашку → обновить TARGETS
-4. Завершить.
+1. Запустить `get_messages.py` (1 сообщение за запуск)
+2. Извлечь все тикеры из caption/text; если тикеры на фото — `analyze_attachments.py FILE_ID [caption]`
+3. Для КАЖДОГО тикера: цена → плашка → TARGETS. Не спрашивать.
 
-Я НЕ ИМЕЮ ПРАВА задавать вопросы типа «запустить анализ?», «хотите проанализировать?», «что делать дальше?» — я просто выполняю полный цикл.
-
-Если тикеры на фото — сначала через `analyze_attachments.py` получить расшифровку, потом выполнить полный цикл для каждого найденного тикера.
-
----
-
-## Architecture
-
-Telegram bot that receives forwarded trade signals (`@biyk_im`), extracts ticker/price/stop/date, checks portfolio (`broker.txt`), fetches current MOEX price, and outputs formatted analysis.
-
-## Command to fetch next message (ONE at a time)
+## Команды
 
 ```powershell
+# Получить 1 следующее сообщение
 $env:PYTHONIOENCODING='utf-8'; python get_messages.py
+
+# Цена с fallback-цепочкой (5 источников)
+python get_moex_data.py TICKER
+
+# Анализ изображения (кэшируется в attachments/<file_unique_id>.json)
+python analyze_attachments.py FILE_ID [caption]
 ```
 
-**Правило:** за один запуск обрабатывается ровно **одно** сообщение.
-Скрипт получает первое непрочитанное сообщение → анализ → пометка выполненным → остановка.
-Следующий запуск — следующее сообщение.
+Всегда использовать префикс `$env:PYTHONIOENCODING='utf-8'`.
 
-## Analysis order (per signal)
+## Инфраструктура
 
-0. **Bond check** — if message text mentions «облигация» or «облигации» → print specific bond tickers/ISINs (e.g. `SU26235RMFS0`) mentioned in the message text, stop
-1. **Digest handling** — never skip digest/news messages; extract each ticker mentioned and process per rules below
-2. **Portfolio check** — `instruments.py`: `in_portfolio(ticker)` checks BOTH `INSTRUMENT_MAP` (ticker → name) AND broker.txt (name must exist). Always use `in_portfolio()` function, not just check instruments.py
+- MOEX ISS доступен только через SOCKS5 `192.168.2.136:1080` (из `.env` PROXY).
+- `get_moex_data.py` падает через 5 источников: direct → proxy → requests → requests+proxy → Yahoo.
+- LM Studio: `http://192.168.2.107:1234/v1/chat/completions`, модель `qwen/qwen3.6-35b-a3b`.
+  - Изображения >800px → crash (Exit code 18446744072635812000). Запасная модель: `qwen3.5-9b-uncensored`.
+- Telegram API: `get_messages.py` пробует PROXY → direct, первый успешный.
 
-## Reminder
-- Ticker in INSTRUMENT_MAP ≠ in portfolio. Must also exist in broker.txt
-- Use `instruments.py` in_portfolio() to verify, it does both checks
-- For each analyzed ticker: also update TARGETS/TARGET_<TICKER>.lua with target and stop-loss lines (create from TARGET_SBER.lua if not exists, ADD new target/stop-loss lines, keep ALL existing lines; if line already exists with same level, skip adding)
-- Max 10 lines in TARGETS files — warn if exceeded
-3. **Get current price** via `get_moex_data.py TICKER` (для всех тикеров, независимо от портфеля)
-4. **Portfolio check** — проверка только для информации (выводится в плашке), не блокирует обработку
-5. **Compute target** from message if specified; else if message mentions an upside % (e.g. «+12%», «апсайд 12%») → target = current_price × (1 + upside%/100) for long, target = current_price × (1 − upside%/100) for short
-6. **Compute stop-loss** from message, or 90% of current price
-7. **Compute target date** (forward_date + срок идеи, or +1 year)
-8. If date < today → `ИДЕЯ ПРОСРОЧЕНА!` + status icon `(✓)` / `(✗)` / `(?)`
-9. **Update TARGETS** — для ВСЕХ тикеров, даже не в портфеле (создать TARGET_<TICKER>.lua, добавить target и stop-loss)
-   - **Long**: target — зелёный, стоплосс — красный
-   - **Short**: target — красный, стоплосс — зелёный
-10. **date_start rule**: `date_start` = forward_date сообщения (формат YYYYMMDD). Если forward_date равна сегодняшней дате → вычесть один день (поставить вчерашнюю).
+## Анализ сигнала (порядок)
 
-## Output format
+1. **Bond check**: если в тексте «облигация»/«облигации» → вывести ISIN из текста, stop.
+2. **Digest**: не пропускать — извлечь каждый упомянутый тикер и обработать.
+3. **Цена**: `get_moex_data.py TICKER` для всех тикеров.
+4. **Портфель**: `instruments.in_portfolio(ticker)` — проверяет И `INSTRUMENT_MAP` (тикер→название), И `broker.txt` (название найдено). Информационно, не блокирует.
+5. **Таргет**: из сообщения; если указан % апсайда → `price × (1 ± upside%/100)` (long +, short −).
+6. **Стоп-лосс**: из сообщения, иначе 90% от текущей цены.
+7. **Дата**: forward_date + срок идеи (макс из диапазона), иначе +1 год.
+8. **Просрочка**: если дата < today → `ИДЕЯ ПРОСРОЧЕНА!` + иконка `(✓)/(✗)/(?)`.
+9. **date_start**: forward_date в YYYYMMDD. Если == сегодня → минус 1 день (вчера).
+10. **Плашка** для каждого тикера:
+    ```
+    ==================================================
+      Инструмент: Название (ТИКЕР)
+      Таргет: XXX₽
+      Дата: YYYY-MM-DD
+      СтопЛосс: XXX₽
+      Текущая цена: XXX₽
+      Статус: В ПОРТФЕЛЕ ✓ / ОТСУТСТВУЕТ В ПОРТФЕЛЕ (?) / (✗)
+    ==================================================
+    ```
+11. **TARGETS/TARGET\_<TICKER>.lua**: ADD новые линии (сохранять ВСЕ существующие). Long: target зелёный (0,200,0), stop красный (255,0,0). Short: наоборот.
+    - Если level уже есть — skip.
+    - **10-лимит**: если добавление превысит 10 → удалить min level и max level, затем добавить. Не останавливаться.
+    - Шаблон: `TARGET_SBER.lua`.
 
-```
-==================================================
-  Инструмент: Название (ТИКЕР)
-  Таргет: 750₽
-  Дата: 2027-03-10
-  СтопЛосс: 542.3₽
-  Текущая цена: 602.6₽
-==================================================
-```
+## CRLF (для Notepad)
 
-- For short ideas: target < price, stop > price. Status icons work the same.
-- Плашка выводится для КАЖДОГО тикера из сообщения, даже если не в портфеле.
+`.gitattributes` форсирует CRLF для `*.lua *.py *.txt *.md *.json`. Не менять.
 
-## MOEX price fetching
+## Ключевые файлы
 
-`get_moex_data.py TICKER` — coordinator trying sources in order:
+| Файл | Назначение |
+|------|-----------|
+| `instruments.py` | `INSTRUMENT_MAP` (85+ тикеров), `in_portfolio()` |
+| `broker.txt` | Портфель (tab: №, name, type, %). Header: `\tИнструмент\tВид\t% активов` |
+| `get_messages.py` | Получение одного сообщения; `MARK_READ=1` в `.env` для авто-прочтения |
+| `get_moex_data.py` | Координатор цен (5 fallback-источников) |
+| `analyze_attachments.py` | Анализ фото/PDF через LM Studio. Кэш в `attachments/` |
+| `.env` | `BOT_TOKEN`, `PROXY`, `MARK_READ` (gitignored) |
+| `TARGETS/` | `TARGET_<TICKER>.lua` с целевыми уровнями |
 
-| Source | Method |
-|--------|--------|
-| `moex/get_data_direct.py` | curl, no proxy (fails — direct timeout) |
-| `moex/get_data_proxy.py` | curl + socks5 **← usually works** |
-| `moex/get_data_requests.py` | Python requests, no proxy (timeout) |
-| `moex/get_data_requests_proxy.py` | Python requests + socks5 (SSL issues) |
-| `moex/get_data_yahoo.py` | Yahoo Finance (stale RF data) |
+## Поиск тикера
 
-**MOEX ISS is only reachable via SOCKS5 proxy** (`192.168.2.136:1080` from `.env`).
+Если неизвестен: `websearch "{company_name} MOEX ticker"` → проверить через `python moex/get_data_proxy.py GUESS` → если найден, добавить в `INSTRUMENT_MAP`.
 
-## Key files
+## Парсинг дат
 
-| File | Purpose |
-|------|---------|
-| `instruments.py` | `INSTRUMENT_MAP` (MOEX ticker → broker.txt name), `in_portfolio()` |
-| `broker.txt` | Portfolio holdings (tab-separated: №, name, type, % assets) |
-| `get_messages.py` | Fetches forwarded messages; respects `MARK_READ` env var |
-| `get_moex_data.py` | MOEX price coordinator with 5-source fallback chain |
-| `analyze_attachments.py` | Принимает FILE_ID и caption из аргументов, скачивает файл, отправляет в LM Studio (`qwen/qwen3.6-35b-a3b`), выводит описание. Не ходит в Telegram API сам. |
-Использование: `python analyze_attachments.py FILE_ID [caption]`
-Кеширует результат в `attachments/<file_unique_id>.json`|
-| `.env` | BOT_TOKEN, PROXY, MARK_READ (gitignored) |
-| `attachments/` | Cached LM Studio descriptions by file_unique_id (gitignored)
-| `TARGETS/` | Target/stop lines per ticker (TARGET_<TICKER>.lua) |
-
-## Tips
-
-- Unknown ticker? Search web for `"{company_name} MOEX ticker"`, then try via `get_moex_data.py TICKER`
-- To find a ticker quickly: try guesses through `python moex/get_data_proxy.py GUESS`
-- Run with `$env:PYTHONIOENCODING='utf-8'` prefix on every Python command
-- Forward date = `forward_date` or `date` field in JSON; срок идеи ranges use the max (e.g. "3-4 недели" = 4 weeks)
-- "горизонте 12 месяцев" in text = +12 months
-- For each analyzed ticker: update TARGETS/TARGET_<TICKER>.lua (create from TARGET_SBER.lua if not exists, ADD new target/stop-loss lines, keep ALL existing lines; if line already exists with same level, skip adding)
-- Max 10 lines in TARGETS files — warn if exceeded
+- `forward_date` из JSON сообщения (Unix timestamp).
+- «3-4 недели» → 4 недели. «горизонте 12 месяцев» → +12 мес.

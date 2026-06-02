@@ -28,11 +28,23 @@ if not TOKEN:
     exit(1)
 
 API_URL = f"https://api.telegram.org/bot{TOKEN}"
-proxies = {"http": PROXY, "https": PROXY} if PROXY else {}
 
-r = requests.get(f"{API_URL}/getUpdates", timeout=15, proxies=proxies)
-if not r.ok:
-    print(f"Error: {r.status_code} - {r.text}")
+def try_fetch(url, params=None):
+    configs = [{"proxies": {}, "label": "direct"}]
+    if PROXY:
+        configs.insert(0, {"proxies": {"http": PROXY, "https": PROXY}, "label": "proxy"})
+    for cfg in configs:
+        try:
+            r = requests.get(url, params=params, timeout=15, proxies=cfg["proxies"])
+            if r.ok:
+                return r, cfg["label"]
+        except requests.RequestException:
+            continue
+    return None, None
+
+r, mode = try_fetch(f"{API_URL}/getUpdates")
+if not r:
+    print("Error: Telegram API unreachable (direct and proxy both failed)")
     exit(1)
 
 data = r.json()
@@ -51,11 +63,7 @@ for update in data["result"]:
         print(json.dumps(msg, indent=2, ensure_ascii=False))
         found = True
         if MARK_READ == "1":
-            requests.get(
-                f"{API_URL}/getUpdates",
-                params={"offset": update_id + 1},
-                timeout=15, proxies=proxies
-            )
+            try_fetch(f"{API_URL}/getUpdates", params={"offset": update_id + 1})
         break
 
 if not found:
