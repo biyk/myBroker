@@ -20,6 +20,9 @@ python get_moex_data.py TICKER
 
 # Анализ изображения (кэшируется в attachments/<file_unique_id>.json)
 python analyze_attachments.py FILE_ID [caption]
+
+# Проверка сигнала по имени/тикеру
+python check_signal.py "НАЗВАНИЕ_ИЛИ_ТИКЕР"
 ```
 
 Всегда использовать префикс `$env:PYTHONIOENCODING='utf-8'`.
@@ -73,6 +76,7 @@ python analyze_attachments.py FILE_ID [caption]
 | `get_moex_data.py` | Координатор цен (5 fallback-источников) |
 | `analyze_attachments.py` | Анализ фото/PDF через LM Studio. Кэш в `attachments/` |
 | `.env` | `BOT_TOKEN`, `PROXY`, `MARK_READ` (gitignored) |
+| `check_signal.py` | Проверка сигнала: цена vs TARGET линии. Если ниже красного → продать, если выше зелёного → удалить и добавить красный на 90% |
 | `TARGETS/` | `TARGET_<TICKER>.lua` с целевыми уровнями |
 
 ## Поиск тикера
