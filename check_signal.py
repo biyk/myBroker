@@ -78,9 +78,15 @@ def is_green(c):
 def is_red(c):
     return (c["r"], c["g"], c["b"]) == RED
 
-def build_new_line(level, color):
+def build_new_line(level, color, date_start="", date_end=""):
     r, g, b = color
-    return f"    {{ level = {level}, color = RGB({r}, {g}, {b}) }},"
+    parts = [f"    {{ level = {level}, color = RGB({r}, {g}, {b})"]
+    if date_start:
+        parts[0] += f", date_start = {date_start}"
+    if date_end:
+        parts[0] += f", date_end = {date_end}"
+    parts[0] += " },"
+    return parts[0]
 
 def run():
     if len(sys.argv) < 2:
@@ -161,6 +167,11 @@ def run():
         new_stop = round(price * 0.9, 2)
         new_lines_to_add = len(triggered_green)
 
+        import datetime
+        today = datetime.date.today()
+        date_start = (today - datetime.timedelta(1)).strftime("%Y%m%d")  # yesterday
+        date_end = (today + datetime.timedelta(365)).strftime("%Y%m%d")  # +1 year
+
         # Check 10-limit
         projected = remaining_count + new_lines_to_add
         if projected > MAX_LINES:
@@ -196,7 +207,7 @@ def run():
 
         if insert_pos is not None:
             for _ in range(new_lines_to_add):
-                new_line = build_new_line(new_stop, RED) + "\n"
+                new_line = build_new_line(new_stop, RED, date_start, date_end) + "\n"
                 lines.insert(insert_pos, new_line)
 
         content = "".join(lines)
