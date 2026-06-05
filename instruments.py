@@ -82,6 +82,9 @@ INSTRUMENT_MAP = {
     "FEES":   "Россети ФСК ЕЭС",
     "NMTP":   "НМТП ао",
     "GLRX":   "Глоракс ао",
+    "LENT":   "Лента",
+    "LSRG":   "Группа ЛСР",
+    "WUSH":   "ВУШ Холднг",
 }
 
 def in_portfolio(ticker, broker_names=None):

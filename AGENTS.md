@@ -1,6 +1,41 @@
 # AGENTS.md
 
-## No commit without permission
+## 🔴 НИЧЕГО НЕ КОММИТИТЬ БЕЗ РАЗРЕШЕНИЯ 🔴
+
+Никаких коммитов без явной команды «сделай коммит» от пользователя. Даже если кажется что «ну это же очевидно надо закоммитить» — НЕТ. Ждать команды.
+
+## Новая команда: «проанализируй ПУТЬ_К_ПАПКЕ»
+
+1. Открыть папку → найти `result.json`
+2. Прочитать все сообщения из `messages[]`
+3. Для каждого: если `photo`/`file` → отправить base64 в LM Studio (минуя `analyze_attachments.py`, т.к. локальные файлы)
+4. Извлечь все тикеры → цена → плашка → TARGETS (стандартный порядок)
+5. Если тикера нет в `INSTRUMENT_MAP` → websearch → проверить `moex/get_data_proxy.py` → добавить
+
+## 🔴 КРИТИЧЕСКОЕ ПРАВИЛО: читать result.json ТОЛЬКО с offset 0 🔴
+
+При обработке экспортированного чата (команда «проанализируй ПУТЬ_К_ПАПКЕ»):
+1. **Всегда читать result.json с offset 0**, никогда не прыгать в середину файла.
+2. Сначала прочитать первые 50 строк → найти все id сообщений → составить полный список.
+3. Только после этого проходить каждое сообщение последовательно.
+4. **Никогда не предполагать**, что более ранние сообщения уже обработаны — даже если кажется, что файл читается повторно.
+5. Ошибка 2026-06-05: чтение с offset 1225 пропустило 5 сообщений (1089747–1089761), включая RENI, YDEX, AKRN, GAZP, WUSH.
+
+```python
+# Отправка локального фото/PDF в LM Studio (альтернатива analyze_attachments.py для локальных файлов)
+import requests, base64
+with open(path, 'rb') as f:
+    b64 = base64.b64encode(f.read()).decode()
+payload = {
+    "model": "qwen/qwen3.6-35b-a3b",
+    "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Опиши изображение"},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+    ]}],
+    "max_tokens": 2000
+}
+r = requests.post("http://192.168.2.107:1234/v1/chat/completions", json=payload, timeout=600)
+```
 
 ## ЖЁСТКОЕ ПРАВИЛО: после «запусти анализ» / «анализ» — полный автомат, без вопросов
 
@@ -23,17 +58,21 @@ python analyze_attachments.py FILE_ID [caption]
 
 # Проверка сигнала по имени/тикеру
 python check_signal.py "НАЗВАНИЕ_ИЛИ_ТИКЕР"
+
+# Анализ экспортированного чата (папка с result.json)
+# Команда: проанализируй ПУТЬ_К_ПАПКЕ
 ```
 
 Всегда использовать префикс `$env:PYTHONIOENCODING='utf-8'`.
 
 ## Инфраструктура
 
-- MOEX ISS доступен только через SOCKS5 `192.168.2.136:1080` (из `.env` PROXY).
+- MOEX ISS доступен только через SOCKS5 (из `.env` PROXY).
 - `get_moex_data.py` падает через 5 источников: direct → proxy → requests → requests+proxy → Yahoo.
 - LM Studio: `http://192.168.2.107:1234/v1/chat/completions`, модель `qwen/qwen3.6-35b-a3b`.
   - Изображения >800px → crash (Exit code 18446744072635812000). Запасная модель: `qwen3.5-9b-uncensored`.
 - Telegram API: `get_messages.py` пробует PROXY → direct, первый успешный.
+- **Локальные фото/PDF**: `analyze_attachments.py` НЕ подходит (требует Telegram file_id). Для локальных файлов → base64 → прямой POST в LM Studio.
 
 ## Анализ сигнала (порядок)
 
@@ -75,13 +114,30 @@ python check_signal.py "НАЗВАНИЕ_ИЛИ_ТИКЕР"
 | `get_messages.py` | Получение одного сообщения; `MARK_READ=1` в `.env` для авто-прочтения |
 | `get_moex_data.py` | Координатор цен (5 fallback-источников) |
 | `analyze_attachments.py` | Анализ фото/PDF через LM Studio. Кэш в `attachments/` |
-| `.env` | `BOT_TOKEN`, `PROXY`, `MARK_READ` (gitignored) |
+| `.env` | `BOT_TOKEN`, `TG_API_ID`, `TG_API_HASH`, `MTVO_HOST`, `MTVO_PORT`, `MTVO_DC`, `PROXY`, `MARK_READ` (gitignored) |
 | `check_signal.py` | Проверка сигнала: цена vs TARGET линии. Если ниже красного → продать, если выше зелёного → удалить и добавить красный на 90% |
 | `TARGETS/` | `TARGET_<TICKER>.lua` с целевыми уровнями |
 
 ## Поиск тикера
 
 Если неизвестен: `websearch "{company_name} MOEX ticker"` → проверить через `python moex/get_data_proxy.py GUESS` → если найден, добавить в `INSTRUMENT_MAP`.
+
+## Новые тикеры (добавлены в сессии)
+
+| Тикер | Название | Когда добавлен |
+|-------|---------|---------------|
+| `LENT` | Лента | 2026-06-04 (дайджест Финам, target 2400₽) |
+| `WUSH`   | ВУШ Холднг | 2026-06-05 (дайджест Финам, target 101₽) |
+| `LSRG`   | Группа ЛСР | 2026-06-04 (инсайты Финам, target 680.5₽) |
+
+## Пакетная обработка (ChatExport)
+
+При команде «проанализируй ПУТЬ_К_ПАПКЕ»:
+1. Открываю `result.json`, читаю все `messages[]`
+2. Прохожу каждое сообщение по порядку, веду `todowrite`
+3. Для сообщений с `photo`/`file` — base64 → LM Studio (локально)
+4. Извлекаю тикеры, получаю цену, проверяю портфель, создаю/обновляю TARGETS
+5. Если тикер не в `INSTRUMENT_MAP` — добавляю
 
 ## Парсинг дат
 
