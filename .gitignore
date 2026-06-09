@@ -6,3 +6,4 @@ attachments/
 __pycache__/
 .idea
 proxy-list.txt
+price_cache/

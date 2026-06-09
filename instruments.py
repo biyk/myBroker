@@ -1,4 +1,6 @@
 import os
+import difflib
+
 
 def load_broker_tickers(path="broker.txt"):
     if not os.path.exists(path):
@@ -13,6 +15,30 @@ def load_broker_tickers(path="broker.txt"):
             if len(parts) >= 2:
                 names.add(parts[1].strip().lower())
     return names
+
+
+def find_ticker(name):
+    name_clean = name.strip().lower().replace(" ", "").replace("-", "").replace("_", "").replace(".", "")
+    for ticker, iname in INSTRUMENT_MAP.items():
+        iname_clean = iname.lower().replace(" ", "").replace("-", "").replace("_", "").replace(".", "")
+        if iname_clean == name_clean:
+            return ticker
+    upper = name.strip().upper()
+    if upper in INSTRUMENT_MAP:
+        return upper
+    best_ticker, best_ratio = None, 0.0
+    for ticker, iname in INSTRUMENT_MAP.items():
+        iname_clean = iname.lower().replace(" ", "").replace("-", "").replace("_", "")
+        ratio = max(
+            difflib.SequenceMatcher(None, name_clean, iname_clean).ratio(),
+            difflib.SequenceMatcher(None, name_clean, iname_clean[:5]).ratio() if len(iname_clean) > 5 else 0
+        )
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_ticker = ticker
+    if best_ratio >= 0.5:
+        return best_ticker
+    return None
 
 INSTRUMENT_MAP = {
     "TATN":   "Татнфт 3ао",
@@ -85,6 +111,7 @@ INSTRUMENT_MAP = {
     "LENT":   "Лента",
     "LSRG":   "Группа ЛСР",
     "WUSH":   "ВУШ Холднг",
+    "PRMD":   "Промомед",
 }
 
 def in_portfolio(ticker, broker_names=None):

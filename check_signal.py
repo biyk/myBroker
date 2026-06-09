@@ -7,37 +7,12 @@ import subprocess
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from instruments import INSTRUMENT_MAP
+from instruments import INSTRUMENT_MAP, find_ticker
 
 TARGETS_DIR = "TARGETS"
 GREEN = (0, 200, 0)
 RED = (255, 0, 0)
 MAX_LINES = 10
-
-def find_ticker(name):
-    import difflib
-    name_clean = name.strip().lower().replace(" ", "").replace("-", "").replace("_", "").replace(".", "")
-    for ticker, iname in INSTRUMENT_MAP.items():
-        iname_clean = iname.lower().replace(" ", "").replace("-", "").replace("_", "").replace(".", "")
-        if iname_clean == name_clean:
-            return ticker
-    upper = name.strip().upper()
-    if upper in INSTRUMENT_MAP:
-        return upper
-    # fuzzy match
-    best_ticker, best_ratio = None, 0.0
-    for ticker, iname in INSTRUMENT_MAP.items():
-        iname_clean = iname.lower().replace(" ", "").replace("-", "").replace("_", "")
-        ratio = max(
-            difflib.SequenceMatcher(None, name_clean, iname_clean).ratio(),
-            difflib.SequenceMatcher(None, name_clean, iname_clean[:5]).ratio() if len(iname_clean) > 5 else 0
-        )
-        if ratio > best_ratio:
-            best_ratio = ratio
-            best_ticker = ticker
-    if best_ratio >= 0.5:
-        return best_ticker
-    return None
 
 def fetch_price(ticker):
     result = subprocess.run(

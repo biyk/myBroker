@@ -1,16 +1,12 @@
-import sys
-sys.path.insert(0, "moex")
-from helpers import load_env, curl_get, extract_price, print_result
-load_env()
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from moex.helpers import load_env, curl_get, extract_price, print_result, make_moex_url
 
-if len(sys.argv) < 2:
-    print("Usage: python moex/get_data_proxy.py TICKER")
-    sys.exit(1)
+def fetch_price(ticker):
+    data = curl_get(make_moex_url(ticker), proxy=True)
+    return extract_price(data)
 
-ticker = sys.argv[1].upper()
-
-url1 = f"https://iss.moex.com/iss/engines/stock/markets/shares/securities/{ticker}.json?iss.meta=off&iss.only=marketdata&marketdata.columns=SECID,BOARDID,LAST"
-data1 = curl_get(url1, proxy=True)
-price = extract_price(data1)
-
-print_result(ticker, price)
+if __name__ == "__main__":
+    load_env()
+    ticker = sys.argv[1].upper() if len(sys.argv) >= 2 else exit(print("Usage: python moex/get_data_proxy.py TICKER"))
+    print_result(ticker, fetch_price(ticker))

@@ -1,17 +1,27 @@
-import subprocess
-import sys
-import os
+import sys, os
 
 sys.stdin.reconfigure(encoding='utf-8', errors='replace')
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from moex.helpers import load_env
+load_env()
+
+from moex.price_cache import get_cached_price, set_cached_price
+from moex.get_data_direct import fetch_price as fetch_direct
+from moex.get_data_proxy import fetch_price as fetch_proxy
+from moex.get_data_requests import fetch_price as fetch_req
+from moex.get_data_requests_proxy import fetch_price as fetch_req_proxy
+from moex.get_data_yahoo import fetch_price as fetch_yahoo
+
 SOURCES = [
-    {"name": "MOEX direct",      "script": "moex/get_data_direct.py"},
-    {"name": "MOEX via proxy",   "script": "moex/get_data_proxy.py"},
-    {"name": "Requests (direct)", "script": "moex/get_data_requests.py"},
-    {"name": "Requests (proxy)",   "script": "moex/get_data_requests_proxy.py"},
-    {"name": "Yahoo Finance",     "script": "moex/get_data_yahoo.py"},
+    ("MOEX direct",        fetch_direct),
+    ("MOEX via proxy",     fetch_proxy),
+    ("Requests (direct)",  fetch_req),
+    ("Requests (proxy)",    fetch_req_proxy),
+    ("Yahoo Finance",      fetch_yahoo),
 ]
 
 if len(sys.argv) < 2:
@@ -20,22 +30,26 @@ if len(sys.argv) < 2:
 
 ticker = sys.argv[1].upper()
 
-for source in SOURCES:
-    result = subprocess.run(
-        [sys.executable, source["script"], ticker],
-        capture_output=True, text=False, timeout=60
-    )
-    stdout = result.stdout.decode("utf-8", errors="replace").strip()
-    lines = [l for l in stdout.split("\n") if l.strip()]
-    price_line = next((l for l in lines if "Текущая цена:" in l), "")
-    has_price = "N/A" not in price_line
+cached = get_cached_price(ticker)
+if cached is not None:
+    print(f"[✓] Cache")
+    print(f"Тикер: {ticker}")
+    print(f"Текущая цена: {cached}₽")
+    sys.exit(0)
 
-    if has_price:
-        print(f"[✓] {source['name']}")
-        print(stdout)
-        sys.exit(0)
-    else:
-        print(f"[✗] {source['name']}")
+for name, fn in SOURCES:
+    try:
+        price = fn(ticker)
+        if price is not None:
+            set_cached_price(ticker, price)
+            print(f"[✓] {name}")
+            print(f"Тикер: {ticker}")
+            print(f"Текущая цена: {price}₽")
+            sys.exit(0)
+        else:
+            print(f"[✗] {name}")
+    except Exception:
+        print(f"[✗] {name}")
 
 print("Все источники недоступны")
 print("Тикер: " + ticker)

@@ -7,19 +7,10 @@ import io
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from moex.helpers import load_env
+
 CACHE_DIR = "attachments"
-
-def load_env():
-    if not os.path.exists(".env"):
-        return
-    with open(".env", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            key, _, val = line.partition("=")
-            os.environ[key.strip()] = val.strip().strip('"').strip("'")
-
 load_env()
 
 TOKEN = os.getenv("BOT_TOKEN")

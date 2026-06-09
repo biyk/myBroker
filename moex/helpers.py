@@ -49,3 +49,30 @@ def extract_price(data):
 def print_result(ticker, price):
     print(f"Тикер: {ticker}")
     print(f"Текущая цена: {price}₽" if price else "Текущая цена: N/A")
+
+def make_moex_url(ticker):
+    return (
+        f"https://iss.moex.com/iss/engines/stock/markets/shares/securities/{ticker}.json"
+        "?iss.meta=off&iss.only=marketdata"
+        "&marketdata.columns=SECID,BOARDID,LAST"
+    )
+
+def fetch_price_requests(ticker, use_proxy=False):
+    import requests as req
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    session = req.Session()
+    session.verify = False
+    session.trust_env = False
+    proxies = None
+    if use_proxy:
+        p = os.getenv("PROXY")
+        if p:
+            proxies = {"http": p, "https": p}
+    try:
+        r = session.get(make_moex_url(ticker), timeout=15, proxies=proxies)
+        if r.ok:
+            return extract_price(r.json())
+    except Exception:
+        pass
+    return None
