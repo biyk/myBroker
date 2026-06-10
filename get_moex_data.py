@@ -1,4 +1,4 @@
-import sys, os
+import sys, os, time, subprocess
 
 sys.stdin.reconfigure(encoding='utf-8', errors='replace')
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -15,6 +15,42 @@ from moex.get_data_proxy import fetch_price as fetch_proxy
 from moex.get_data_requests import fetch_price as fetch_req
 from moex.get_data_requests_proxy import fetch_price as fetch_req_proxy
 from moex.get_data_yahoo import fetch_price as fetch_yahoo
+
+LOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "price_cache", ".lock")
+
+
+def _lock_wait():
+    while True:
+        if not os.path.exists(LOCK_FILE):
+            break
+        try:
+            with open(LOCK_FILE) as f:
+                pid = int(f.read().strip())
+        except (ValueError, IOError):
+            break
+        try:
+            subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
+                           capture_output=True, timeout=5)
+            if pid == os.getpid():
+                break
+            time.sleep(0.5)
+        except Exception:
+            break
+
+
+def _lock_acquire():
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    with open(LOCK_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+
+def _lock_release():
+    try:
+        if os.path.exists(LOCK_FILE):
+            os.remove(LOCK_FILE)
+    except Exception:
+        pass
+
 
 SOURCES = [
     ("MOEX direct",        fetch_direct),
@@ -37,20 +73,27 @@ if cached is not None:
     print(f"Текущая цена: {cached}₽")
     sys.exit(0)
 
-for name, fn in SOURCES:
-    try:
-        price = fn(ticker)
-        if price is not None:
-            set_cached_price(ticker, price)
-            print(f"[✓] {name}")
-            print(f"Тикер: {ticker}")
-            print(f"Текущая цена: {price}₽")
-            sys.exit(0)
-        else:
-            print(f"[✗] {name}")
-    except Exception:
-        print(f"[✗] {name}")
+_lock_wait()
+_lock_acquire()
 
-print("Все источники недоступны")
-print("Тикер: " + ticker)
-print("Текущая цена: N/A")
+try:
+    for name, fn in SOURCES:
+        try:
+            price = fn(ticker)
+            if price is not None:
+                set_cached_price(ticker, price)
+                print(f"[✓] {name}")
+                print(f"Тикер: {ticker}")
+                print(f"Текущая цена: {price}₽")
+                time.sleep(1)
+                sys.exit(0)
+            else:
+                print(f"[✗] {name}")
+        except Exception:
+            print(f"[✗] {name}")
+
+    print("Все источники недоступны")
+    print("Тикер: " + ticker)
+    print("Текущая цена: N/A")
+finally:
+    _lock_release()
