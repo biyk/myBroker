@@ -101,8 +101,7 @@ def process_export(folder):
             print(f'  Document: yes')
 
         if text.strip():
-            display = text[:500] + '...' if len(text) > 500 else text
-            print(f'  Text: {display}')
+            print(f'  Text: {text}')
             tickers = extract_tickers(text)
             if tickers:
                 print(f'  Tickers: {tickers}')

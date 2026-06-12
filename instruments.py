@@ -112,6 +112,7 @@ INSTRUMENT_MAP = {
     "LSRG":   "Группа ЛСР",
     "WUSH":   "ВУШ Холднг",
     "PRMD":   "Промомед",
+    "LKOH":   "Лукойл",
 }
 
 def in_portfolio(ticker, broker_names=None):
