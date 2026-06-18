@@ -6,6 +6,8 @@
 
 -- ========== НАСТРОЙКА ЛИНИЙ ==========
 local Levels = {
+    { level = 400, color = RGB(0, 200, 0),   date_start = 20260617, date_end = 20260817 },
+    { level = 294.84, color = RGB(255, 0, 0),   date_start = 20260617, date_end = 20260817 },
     { level = 600, color = RGB(0, 200, 0),   date_start = 20260525, date_end = 20270518 },
     { level = 351.23, color = RGB(255, 0, 0),   date_start = 20260525, date_end = 20270518 },
     { level = 354.6, color = RGB(255, 0, 0),   date_start = 20260601, date_end = 20270602 },
