@@ -8,6 +8,7 @@
 local Levels = {
     { level = 640, color = RGB(0, 200, 0),    date_start = 20260617, date_end = 20270617 },
     { level = 527.49, color = RGB(255, 0, 0), date_start = 20260617, date_end = 20270617 },
+    { level = 532.53, color = RGB(255, 0, 0), date_start = 20260620, date_end = 20270620 },
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
