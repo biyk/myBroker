@@ -97,6 +97,19 @@ python check_signal.py "НАЗВАНИЕ_ИЛИ_ТИКЕР"
   - Изображения >800px → crash (Exit code 18446744072635812000). Запасная модель: `qwen3.5-9b-uncensored`.
 - Telegram API: `get_messages.py` пробует PROXY → direct, первый успешный.
 - **Локальные фото/PDF**: `analyze_attachments.py` НЕ подходит (требует Telegram file_id). Для локальных файлов → base64 → прямой POST в LM Studio.
+- `bond_coupons.py` получает купонные выплаты по портфелю из `bonds.txt`. Кэш: `temp/bond_map.json` (справочник MOEX) + `temp/bond_coupon_cache.json` (данные купонов), TTL 1 день.
+
+## Купонные выплаты (bond_coupons.py)
+
+```powershell
+python bond_coupons.py --week                # купоны на этой неделе
+python bond_coupons.py --month               # купоны в этом месяце
+python bond_coupons.py --next-month          # купоны в следующем месяце
+python bond_coupons.py --bond "ОФЗ 26219"    # по конкретной облигации
+python bond_coupons.py --from YYYY-MM-DD --to YYYY-MM-DD  # произвольный период
+```
+
+Читает `bonds.txt`, маппит названия на MOEX SECID через поиск по SHORTNAME, получает COUPONVALUE + NEXTCOUPON + COUPONPERIOD, рассчитывает все будущие даты выплат. Учитывает позицию (количество штук). Сортирует по дате.
 
 ## Анализ сигнала (порядок)
 
@@ -142,6 +155,8 @@ python check_signal.py "НАЗВАНИЕ_ИЛИ_ТИКЕР"
 | `analyze_attachments.py` | Анализ фото/PDF через LM Studio. Кэш в `attachments/` |
 | `.env` | `BOT_TOKEN`, `TG_API_ID`, `TG_API_HASH`, `MTVO_HOST`, `MTVO_PORT`, `MTVO_DC`, `PROXY`, `MARK_READ` (gitignored) |
 | `check_signal.py` | Проверка сигнала: цена vs TARGET линии. Если ниже красного → продать, если выше зелёного → удалить и добавить красный на 90% |
+| `bond_coupons.py` | Расчёт купонных выплат по `bonds.txt`. Кэш в `temp/`, TTL 1 день |
+| `bonds.txt` | Портфель облигаций (tab: №, name, %, type, position). Header: `\tИнструмент\t% активов\tВид\tПозиция` |
 | `TARGETS/` | `TARGET_<TICKER>.lua` с целевыми уровнями |
 
 ## Поиск тикера
