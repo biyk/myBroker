@@ -24,7 +24,7 @@ API_URL = f"https://api.telegram.org/bot{TOKEN}"
 def try_fetch(url, params=None):
     configs = [{"proxies": {}, "label": "direct"}]
     if PROXY:
-        configs.insert(0, {"proxies": {"http": PROXY, "https": PROXY}, "label": "proxy"})
+        configs.append({"proxies": {"http": PROXY, "https": PROXY}, "label": "proxy"})
     for cfg in configs:
         try:
             r = requests.get(url, params=params, timeout=15, proxies=cfg["proxies"])
