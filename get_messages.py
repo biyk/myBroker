@@ -22,12 +22,13 @@ if not TOKEN:
 API_URL = f"https://api.telegram.org/bot{TOKEN}"
 
 def try_fetch(url, params=None):
-    configs = [{"proxies": {}, "label": "direct"}]
+    configs = []
     if PROXY:
-        configs.append({"proxies": {"http": PROXY, "https": PROXY}, "label": "proxy"})
+        configs.append({"proxies": {"http": PROXY, "https": PROXY}, "label": "proxy", "timeout": 15})
+    configs.append({"proxies": {}, "label": "direct", "timeout": 5})
     for cfg in configs:
         try:
-            r = requests.get(url, params=params, timeout=15, proxies=cfg["proxies"])
+            r = requests.get(url, params=params, timeout=cfg["timeout"], proxies=cfg["proxies"])
             if r.ok:
                 return r, cfg["label"]
         except requests.RequestException:
