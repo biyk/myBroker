@@ -29,9 +29,9 @@ def _lock_wait():
         except (ValueError, IOError):
             break
         try:
-            subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
-                           capture_output=True, timeout=5)
-            if pid == os.getpid():
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
+                                capture_output=True, timeout=5)
+            if r.returncode != 0 or "PID" not in r.stdout.decode("cp1251", errors="replace"):
                 break
             time.sleep(0.5)
         except Exception:

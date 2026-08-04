@@ -118,6 +118,7 @@ INSTRUMENT_MAP = {
     "OZPH":   "Озон Фармацевтика",
     "PIKK":   "ПИК ао",
     "APRI":   "АПРИ",
+    "SMLT":   "ГК Самолёт",
 }
 
 def in_portfolio(ticker, broker_names=None):
