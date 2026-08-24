@@ -8,12 +8,12 @@
 local Levels = {
     { level = 215, color = RGB(0, 200, 0),   date_start = 20260525, date_end = 20270520 },
     { level = 156.06, color = RGB(255, 0, 0),   date_start = 20260525, date_end = 20270520 },
-    { level = 187.77, color = RGB(0, 200, 0),   date_start = 20260525, date_end = 20260619 },
-    { level = 165.63, color = RGB(255, 0, 0),   date_start = 20260525, date_end = 20260619 },
     { level = 245, color = RGB(0, 200, 0),     date_start = 20260525, date_end = 20270521 },
     { level = 231, color = RGB(0, 200, 0),     date_start = 20260525, date_end = 20270522 },
     { level = 155.82, color = RGB(255, 0, 0),  date_start = 20260525, date_end = 20270522 },
     { level = 212.6, color = RGB(0, 200, 0),   date_start = 20260525, date_end = 20270522 },
+    { level = 167.16, color = RGB(0, 200, 0),  date_start = 20260811, date_end = 20260908 },
+    { level = 156.82, color = RGB(255, 0, 0),  date_start = 20260811, date_end = 20260908 },
     { level = 168.28, color = RGB(255, 0, 0),  date_start = 20260615, date_end = 20260714 },
     { level = 188.58, color = RGB(0, 200, 0),  date_start = 20260615, date_end = 20260714 },
 }
