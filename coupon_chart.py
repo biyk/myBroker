@@ -41,10 +41,32 @@ def collect_payments(months_ahead=12):
     cache = load_coupon_cache()
     print(f"  {len(cache)} записей")
 
+    # Fallback: некоторые погашенные/исключённые из листинга облигации
+    # отсутствуют в свежем bond_map, но есть в кэше купонов — используем его
+    def find_secid_fallback(name):
+        secid = find_secid(name, bond_map)
+        if secid:
+            return secid
+        # поиск в кэше купонов по SHORTNAME/SECID
+        name_clean = name.lower().replace(" ", "").replace("-", "").replace(".", "")
+        for csecid, info in cache.items():
+            if not isinstance(info, dict):
+                continue
+            sname = str(info.get("SHORTNAME", "") or info.get("shortname", ""))
+            sname_clean = sname.lower().replace(" ", "").replace("-", "").replace(".", "")
+            if name_clean == sname_clean:
+                return csecid
+            if name.lower() in sname.lower():
+                return csecid
+            # также пробуем по SECID напрямую
+            if csecid.lower().replace(" ", "").replace("-", "") == name_clean:
+                return csecid
+        return None
+
     events = []   # [(date_iso, name, isin, amount, kind)]
     skipped = []
     for name, position in portfolio:
-        secid = find_secid(name, bond_map)
+        secid = find_secid_fallback(name)
         if not secid:
             skipped.append((name, "нет в справочнике"))
             continue

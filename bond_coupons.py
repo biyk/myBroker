@@ -109,12 +109,11 @@ def save_coupon_cache(cache):
 
 def fetch_bond_coupon(secid, cache):
     now_ts = datetime.now().timestamp()
-    if secid in cache:
-        c = cache[secid]
-        if isinstance(c, dict) and "_ts" in c:
-            age = now_ts - c["_ts"]
-            if age < 86400:
-                return c
+    stale = cache.get(secid) if isinstance(cache.get(secid), dict) else None
+    if stale and isinstance(stale, dict) and "_ts" in stale:
+        age = now_ts - stale["_ts"]
+        if age < 86400:
+            return stale
     url = (
         f"https://iss.moex.com/iss/engines/stock/markets/bonds/securities/{secid}.json"
         "?iss.meta=off&iss.only=securities"
@@ -124,9 +123,14 @@ def fetch_bond_coupon(secid, cache):
     if not data:
         data = curl_get_bond(url, proxy=True)
     if not data:
+        # MOEX не ответил (погашенная/делистингованная бумага) — используем stale-кэш
+        if stale and stale.get("COUPONVALUE") and stale.get("NEXTCOUPON"):
+            return stale
         return None
     rows = data.get("securities", {}).get("data", [])
     if not rows:
+        if stale and stale.get("COUPONVALUE") and stale.get("NEXTCOUPON"):
+            return stale
         return None
     row = rows[0]
     cols = data["securities"]["columns"]
