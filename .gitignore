@@ -7,3 +7,12 @@ __pycache__/
 .idea
 proxy-list.txt
 price_cache/
+working.json
+working.json.lock
+*.lock
+# Журнал снятых уровней: локальные операционные данные (как price_cache), а не код
+TARGETS/history.log
+
+# Экспорт чата Telegram — данные, а не код: в репозиторий идёт только README
+export/*
+!export/README.md

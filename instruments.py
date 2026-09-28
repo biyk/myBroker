@@ -3,17 +3,23 @@ import difflib
 
 
 def load_broker_tickers(path="broker.txt"):
+    r"""Имена бумаг из портфеля (нижним регистром) по tab-файлу брокера.
+
+    Первая колонка — порядковый номер, поэтому «строка портфеля» = первый столбец состоит
+    из цифр. Раньше заголовок отсекался проверкой `line.startswith("\tИнструмент")`, но выше
+    по коду стоит line.strip(), который этот таб и съедает: проверка мёртвая, и из строки
+    «\tИнструмент\tВид\t% активов» в множество попадало имя «вид». Счёт покрытия портфеля
+    завышался на единицу, а in_portfolio(«ВИД») вернул бы True.
+    """
     if not os.path.exists(path):
         return set()
     names = set()
     with open(path, encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
-            if not line or line.startswith("\tИнструмент"):
+            parts = line.strip().split("\t")
+            if len(parts) < 2 or not parts[0].strip().isdigit():
                 continue
-            parts = line.split("\t")
-            if len(parts) >= 2:
-                names.add(parts[1].strip().lower())
+            names.add(parts[1].strip().lower())
     return names
 
 
@@ -99,6 +105,7 @@ INSTRUMENT_MAP = {
     "DOMRF":  "ДОМ.РФ",
     "SIBN":   "Газпром нефть",
     "SVCB":   "Совкомбанк",
+    "BSPB":   "БСП ао",
     "VSEH":   "ВсеИнструменты.ру",
     "AFLT":   "Аэрофлот",
     "FLOT":   "Совкомфлот",
@@ -120,6 +127,7 @@ INSTRUMENT_MAP = {
     "PIKK":   "ПИК ао",
     "APRI":   "АПРИ",
     "SMLT":   "ГК Самолёт",
+    "UGLD":   "Южуралзолото ГК",
 }
 
 def in_portfolio(ticker, broker_names=None):

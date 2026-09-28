@@ -1,4 +1,4 @@
-import sys, os, time, subprocess
+import sys, os, time, subprocess, json
 
 sys.stdin.reconfigure(encoding='utf-8', errors='replace')
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -60,17 +60,30 @@ SOURCES = [
     ("Yahoo Finance",      fetch_yahoo),
 ]
 
-if len(sys.argv) < 2:
-    print("Usage: python get_moex_data.py TICKER")
+# §4.2: --json — одна строка JSON в stdout, машинные потребители (check_signal.py,
+# lib/prices.py) не разбирают человекочитаемый вывод по подстроке.
+_args = [a for a in sys.argv[1:] if not a.startswith("--")]
+JSON_MODE = "--json" in sys.argv[1:]
+if not _args:
+    print("Usage: python get_moex_data.py [--json] TICKER")
     sys.exit(1)
 
-ticker = sys.argv[1].upper()
+ticker = _args[0].upper()
+
+
+def emit_json(obj):
+    if JSON_MODE:
+        print(json.dumps(obj, ensure_ascii=False))
+
 
 cached = get_cached_price(ticker)
 if cached is not None:
-    print(f"[✓] Cache")
-    print(f"Тикер: {ticker}")
-    print(f"Текущая цена: {cached}₽")
+    if JSON_MODE:
+        emit_json({"ticker": ticker, "price": float(cached), "source": "cache", "cached": True})
+    else:
+        print(f"[✓] Cache")
+        print(f"Тикер: {ticker}")
+        print(f"Текущая цена: {cached}₽")
     sys.exit(0)
 
 _lock_wait()
@@ -82,16 +95,24 @@ try:
             price = fn(ticker)
             if price is not None:
                 set_cached_price(ticker, price)
-                print(f"[✓] {name}")
-                print(f"Тикер: {ticker}")
-                print(f"Текущая цена: {price}₽")
+                if JSON_MODE:
+                    emit_json({"ticker": ticker, "price": float(price), "source": name, "cached": False})
+                else:
+                    print(f"[✓] {name}")
+                    print(f"Тикер: {ticker}")
+                    print(f"Текущая цена: {price}₽")
                 time.sleep(1)
                 sys.exit(0)
             else:
-                print(f"[✗] {name}")
+                if not JSON_MODE:
+                    print(f"[✗] {name}")
         except Exception:
-            print(f"[✗] {name}")
+            if not JSON_MODE:
+                print(f"[✗] {name}")
 
+    if JSON_MODE:
+        emit_json({"ticker": ticker, "price": None, "source": None, "error": "Все источники недоступны"})
+        sys.exit(1)
     print("Все источники недоступны")
     print("Тикер: " + ticker)
     print("Текущая цена: N/A")

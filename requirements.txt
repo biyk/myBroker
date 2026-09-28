@@ -1,0 +1,16 @@
+# requirements.txt — внешние зависимости пайплайна myBroker
+# Python 3.10.11 (на 3.12 не тестировалось)
+# Установка: pip install -r requirements.txt
+
+# HTTP-клиент для MOEX ISS и Telegram Bot API
+requests>=2.31,<3
+
+# urllib3 >=2.0 совместим с requests 2.32.x
+# (RequestsDependencyWarning на urllib3 2.6.3 — известная ложная тревога requests 2.32.x)
+urllib3>=2.0,<3
+
+# Обработка изображений (vision backend, analyze_attachments)
+Pillow>=10.0
+
+# Чтение PDF-слоя (analyze_attachments, fitz = PyMuPDF)
+PyMuPDF>=1.23
