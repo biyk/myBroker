@@ -15,8 +15,9 @@ import hashlib
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import config, llm, metrics
+from . import config, laya, llm, metrics
 
 EXTRACT_PROMPT = """Ты — агент-аналитик торговых сигналов Московской биржи (MOEX).
 Ниже текст сообщения и (возможно) распознанный текст вложения (фото/PDF).
@@ -296,3 +297,511 @@ def _write_cache(path, verified, extraction, problems, agent_out=None):
     повторном прогоне снова показать, что именно судья перетёр, а не молча отдать итог."""
     _write_json(path, {"verified": verified, "problems": problems,
                        "extraction": extraction, "agent": agent_out})
+
+
+# ============================================================ LAYA + RACE + TEXT
+# Бенчмарк 30.09 (temp/bench_log.txt): qwen3.6 даёт валидный JSON лишь в 2/10 (остальные
+# «нет/незакрытый/неполный JSON»), Omni жив, но ложился на 300с в 2/10. Поэтому текст
+# сообщения гонится НА ГОНКЕ (qwen3.6 vs Omni, кто первый даст валидный по ФОРМАТУ ответ),
+# формат — ТЕКСТ (не JSON), а быстрый decision-слой (есть ли облигации/акции, сколько
+# бумаг) снимает с дорогой генерации то, что умеет однотактовый классификатор Laya.
+from concurrent.futures import TimeoutError as FuturesTimeout
+
+# Формат ответа извлекающей ветки (НЕ JSON — qwen3.6 JSON не варит). «Обоснование» —
+# сливное окно для болтовни модели: пусть выговорится, в таргеты эти токены не идут.
+# 🔴 Без угловых скобок-заглушек: qwen3.6 при temperature=0 охотно копирует их дословно
+# («Бумага: <название или тикер>») — подсказки даны словами, а парсер всё равно отклоняет
+# любой ответ со скобками (см. parse_race_answer).
+RACE_PROMPT = """Ты — аналитик сигналов Московской биржи. Из сообщения ниже вытащи
+ОДНУ главную бумагу (акцию). Ответ — ровно эти 5 строк. НЕ JSON. После двоеточия пиши
+только реальные данные из сообщения, без пояснений и угловых скобок.
+
+Бумага: название компании-эмитента или её тикер — слово в слово как в сообщении
+Цена: целевая цена в рублях из сообщения, иначе слово нет
+Потенциал роста: число процентов из сообщения, иначе слово нет
+Горизонт: один из 1 месяц, 3 месяца, полгода, год — или не указано
+Обоснование: короткий свободный комментарий
+
+ПРАВИЛА:
+- Имя бумаги и числа бери только из сообщения; не переноси сюда ничего из этой инструкции.
+- В строке «Бумага» стоит только название компании или тикер — не служебное слово.
+- Если в сообщении НЕСКОЛЬКО разных бумаг — в строке «Бумага» напиши слово несколько.
+- Если акций в сообщении нет (только облигации/ОФЗ/купон или ничего про акции) — в
+  строке «Бумага» напиши слово нет.
+- Чисел нет в сообщении — пиши нет, не выдумывай.
+- Направление: если речь о продаже/шорте — начни «Обоснование» со слова ШОРТ."""
+
+# Быстрый вызов только за облигациями (bond-ветка): названия + ISIN построчно.
+BONDS_PROMPT = """Перечисли ВСЕ упомянутые в тексте облигации/ОФЗ (не акции).
+Каждую — отдельной строкой в формате:
+Облигация: <название или ОФЗ/серия> | ISIN: <RU..., если есть, иначе нет> | Купон: <доходность/купон из текста или нет>
+Если облигаций нет — верни ровно одну строку: Облигация: нет
+
+ТЕКСТ:
+{message}"""
+
+# Варианты извлекающего промпта: Laya по фичам текста может выбрать вариант; пока —
+# дефолт + одна альтернатива «с примером» для текстов без явного тикера.
+EXTRACT_PROMPT_VARIANTS = {
+    "default": RACE_PROMPT,
+    "example": RACE_PROMPT + "\n\nПРИМЕР ответа:\nБумага: Лукойл\nЦена: 8500\n"
+               "Потенциал роста: 12\nГоризонт: 3 месяца\nОбоснование: отскок после отчёта",
+}
+
+# Порог вероятности noul, ниже которого Laya-решение считается «нет».
+_LAYA_THRESHOLD = 0.5
+
+# Типизированные вопросы Laya (один forward-pass на все три).
+LAYA_QUESTIONS = {
+    "has_bonds": {
+        "type": "noul",
+        "instructions": "Упоминаются ли в тексте облигации: облигация, ОФЗ, купон, "
+                        "доходность к погашению, флоатер, ISIN, ГЗО, корпоративная бумага?",
+        "criteria": {"false": "облигаций нет", "true": "облигации упомянуты"},
+    },
+    "has_stocks": {
+        "type": "noul",
+        "instructions": "Упоминаются ли в тексте акции или их тикеры/названия эмитентов "
+                        "Московской биржи (SBER, Газпром, $ТИКЕР, #ТИКЕР)?",
+        "criteria": {"false": "акций нет", "true": "акции упомянуты"},
+    },
+    "count": {
+        "type": "choice",
+        "instructions": "Сколько разных ценных бумаг (акций) с сигналами в тексте?",
+        "criteria": {"none": "ни одной акции", "one": "ровно одна акция",
+                     "several": "несколько акций"},
+    },
+}
+
+# Ключевые слова для эвристики-фолбэка, когда Laya недоступна.
+_BOND_KEYWORDS = ("облиг", "офз", "купон", "доходност", "погашен", "флоатер",
+                  "isin", "ru0", "гзо", "корпоративн", "бф ", "а-а ", "нлж")
+_STOCK_HINTS = ("акци", "$", "#", "тикер", "таргет", "апсайд", "цель", "растёт",
+                "растет", "дивиденд", "лонг", "шорт")
+# 🔴 Recall-подстраховка: Laya-multilingual недоопределяет акции (замер: noul=0.045 на
+# «Газпром растёт»), а многие сообщения называют эмитента простым словом без $/#/«таргет».
+# Карта «часть названия → CANON-ticker»: считаем РАЗНЫЕ эмитенты (одна акция может
+# упоминаться и словом, и кодом — это ОДИН эмитент, не два). 2+ разных → multi (defer).
+# Лишняя сработка безобидна (гонка скажет «нет»); потерянный сигнал — нет.
+_ISSUER_STEMS = {
+    "сбер": "SBER", "sber": "SBER",
+    "лукойл": "LKOH", "lkoh": "LKOH",
+    "газпром": "GAZP", "gazp": "GAZP",
+    "норник": "GMKN", "норильск": "GMKN", "gmkn": "GMKN",
+    "татнеф": "TATN", "tatn": "TATN",
+    "x5": "X5", "икс5": "X5",
+    "озон": "OZON", "ozon": "OZON",
+    "магнит": "MGNT", "mgnt": "MGNT",
+    "северстал": "CHMF", "chmf": "CHMF",
+    "фосагр": "PHOR", "фосфор": "PHOR",
+    "втб": "VTBR", "vtbr": "VTBR",
+    "ростелек": "RTKM", "rtkm": "RTKM",
+    "полюс": "PLZL", "plzl": "PLZL",
+    "полимет": "PMEK", "pmek": "PMEK",
+    "новат": "NVTK", "nvtk": "NVTK",
+    "транснеф": "TRNFP", "trnfp": "TRNFP",
+    "сургут": "SIBN", "sibn": "SIBN",
+    "аэрофлот": "AFLT", "aflt": "AFLT",
+    "совкомфлот": "FLOT", "flot": "FLOT",
+    "черкиз": "CHZK", "chzk": "CHZK",
+    "мвидео": "MVID", "mvid": "MVID",
+    "лср": "LSRG",
+}
+
+
+def _distinct_issuers(low):
+    """Мн-во CANON-идентификаторов эмитентов, упомянутых в тексте (по подстроке)."""
+    return {iid for stem, iid in _ISSUER_STEMS.items() if stem in low}
+
+
+def laya_race_enabled():
+    """Текстовая ветка laya/race активна (для сообщений без вложений)."""
+    return bool(config.LAYA_ENABLED)
+
+
+def _keyword_decision(text):
+    """Эвристика-фолбэк, когда Laya недоступна. presence — по ключевым словам/hints;
+    count/multi — по числу РАЗНЫХ эмитентов: объединяем явные тикеры ($X/#Y) и слова
+    из _ISSUER_STEMS («Сбер», «Лукойл» …) в CANON-иды, чтобы «$SBER Сбербанк» = 1, а
+    «Сбер, Лукойл, Газпром» = 3 → several → defer."""
+    low = text.lower()
+    bonds = any(k in low for k in _BOND_KEYWORDS)
+    stocks = any(k in low for k in _STOCK_HINTS) or bool(re.findall(r"\$[A-Za-zА-Яа-я]{2,6}", text))
+    issuers = set(t.upper() for t in re.findall(r"[$#]([A-Za-zА-Яа-я]{2,6})", text))
+    issuers |= _distinct_issuers(low)      # recall: эмитент назван простым словом без $/#
+    stocks = stocks or bool(issuers)
+    # Страховка от отрицания: «акций тут нет» содержит подстроку «акци» из _STOCK_HINTS,
+    # но это ОТСУТСТВИЕ акций. Если названных эмитентов нет и текст явно отрицает акции —
+    # не считаем акции присутствующими (иначе bond-only уедет в акционное извлечение).
+    if not issuers and re.search(r"акци\w*\s+(?:тут\s+|здесь\s+)?нет|нет\s+акци|без\s+акци", low):
+        stocks = False
+    count = "several" if len(issuers) >= 2 else ("one" if stocks else "none")
+    return {"bonds": bonds, "stocks": stocks, "count": count,
+            "multi": count == "several", "source": "keyword",
+            "issuers": sorted(issuers), "bonds_p": None, "stocks_p": None}
+
+
+def decide(text):
+    """Decision-слой: есть ли облигации / акции / сколько бумаг.
+    Сначала Laya (один forward), при недоступности — keyword-эвристика.
+    🔴 Laya-multilingual на финансовом тексте ЗАМЕТНО недоопределяет акции (в smoke
+    "Сбербанк SBER" дало has_stocks=0.006). Ложный «нет» здесь опаснее ложного «да»:
+    он тихо пропускает сигнал. Поэтому presence берём ОБЪЕДИНЕНИЕМ (Laya ИЛИ keyword),
+    а count/defer — за Laya (её сильная сторона — мгновенная классификация).
+    -> {'bonds':bool,'stocks':bool,'count':'one|several|none','multi':bool,
+        'source':'laya|keyword','bonds_p':float|None,'stocks_p':float|None}"""
+    if laya.available():
+        try:
+            ans = laya.decide(text, LAYA_QUESTIONS)
+            bonds_p = float((ans.get("has_bonds") or {}).get("noul") or 0.0)
+            stocks_p = float((ans.get("has_stocks") or {}).get("noul") or 0.0)
+            count = ((ans.get("count") or {}).get("choice") or "").lower()
+            if count not in ("none", "one", "several"):
+                count = "one" if stocks_p >= _LAYA_THRESHOLD else "none"
+            kw = _keyword_decision(text)          # подстраховка recall по ключевым словам
+            bonds = bonds_p >= _LAYA_THRESHOLD or kw["bonds"]
+            stocks = stocks_p >= _LAYA_THRESHOLD or kw["stocks"]
+            # 🔴 defer (multi) решаем ТОЛЬКО по keyword-подтвеждённым РАЗНЫМ эмитентам.
+            # ЗАМЕР 30.09: Laya-multilingual ставит count=several на ОЧЕВИДНО одиночном
+            # «Норникель, таргет 15800, потенциал 15%» → доверять её count для defer нельзя:
+            # ложный defer ТИХО роняет сигнал (худший из отказов). Пропущенный defer безобиден
+            # (обработаем как одиночную бумагу). kw['multi'] = ≥2 разных CANON-эмитента/тикера.
+            multi = kw["multi"]
+            if multi:
+                count = "several"
+            elif not stocks:
+                count = "none"
+            else:
+                count = "one"
+            return {"bonds": bonds, "stocks": stocks, "count": count, "multi": multi,
+                    "source": "laya", "issuers": kw["issuers"],
+                    "bonds_p": bonds_p, "stocks_p": stocks_p}
+        except laya.LayaUnavailable:
+            metrics.inc("laya_decide_fallback")
+        except Exception as e:
+            metrics.inc("laya_decide_errors")
+            print(f"    [laya] decide ошибка: {type(e).__name__}: {e}", flush=True)
+    return _keyword_decision(text)
+
+
+def _num_or_none(tok):
+    tok = (tok or "").strip().replace("\u00a0", "").replace(" ", "").replace(",", ".")
+    tok = tok.rstrip(".%₽рР ")
+    m = re.search(r"-?\d+(?:\.\d+)?", tok)
+    if not m:
+        return None
+    try:
+        return float(m.group())
+    except ValueError:
+        return None
+
+
+def parse_race_answer(text):
+    """Толерантный построчный парсер текстового формата извлекающей ветки.
+    -> dict {'signals':[sig], 'bonds':[], 'multi':bool} либо None, если формата нет
+    (ни одной распознанной строки-ключа) — значит ответ мусор и гонку надо продолжить.
+    Ключи по префиксам: Бумага/Название, Цена/Таргет/Цель, Потенциал/Рост, Горизонт,
+    Обоснование/Комментарий. Пустое/«нет» значение => None."""
+    if not text or not text.strip():
+        return None
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    got = False
+    name = price = pct = horizon = rationale = None
+    paper_vals = []
+    for l in lines:
+        low = l.lower()
+        val = l.split(":", 1)[1].strip() if ":" in l else ""
+        # Префикс «бумаг» ловит и падеж модели («Бумагу:», «Бумаге:»), а не только «Бумага»;
+        # \b не ставим — иначе инфлексированная метка не сматчится и сигнал молча теряется.
+        if re.match(r"^(бумаг|назван|тикер)", low):
+            got = True
+            paper_vals.append(val)
+            name = val
+        elif re.match(r"^(цена|таргет|цель|целевая)\b", low):
+            got = True
+            price = val
+        elif re.match(r"^(потенциал|рост|апсайд|доходность\s*%|\s*%)", low):
+            got = True
+            pct = val
+        elif re.match(r"^(горизонт|срок)\b", low):
+            got = True
+            horizon = val
+        elif re.match(r"^(обоснование|комментарий|вывод|мысль)", low):
+            got = True
+            rationale = val
+    if not got:
+        return None
+    # Модель может повторять ОДИН и тот же блок «Бумага: X» (болтовня/зацикливание) —
+    # дедуп по значению, чтобы повтор НЕ читался как «несколько разных бумаг». Имя —
+    # первое непустое (не «нет»), distinct — число РАЗНЫХ непустых имён.
+    named_vals = [v for v in paper_vals if v and v.strip().lower() not in ("", "нет", "-", "—")]
+    distinct = {v.strip().lower() for v in named_vals}
+    if named_vals:
+        name = next(iter([v for v in named_vals if v.strip()])) or name
+    # Модель иногда копирует шаблон-заглушку вместо реальной бумаги
+    # («Бумага: <название или тикер>», «Бумага: [name/ticker]») — угловые/квадратные
+    # скобки означают «подсказку не заполнили». Настоящее название акции их не содержит.
+    # Это НЕ валидный сигнал: отклоняем, чтобы гонка не приняла мусор и не закоммитила
+    # фиктивную бумагу (тогда вызывающий падает на старый JSON-путь).
+    if any(c in (name or "") for c in "<>[]"):
+        return None
+    name_l = (name or "").lower()
+    # 🔴 Недополненный шаблон: qwen3.6 при temperature=0 копирует подписи полей вместо
+    # реальных бумаг. Настоящее название акции/тикер не содержит этих слов-заглушек;
+    # если они в строке «Бумага» есть — модель не заполнила формат, это не сигнал (None).
+    _HINT_TOKENS = ("напр", "например", "пояснен", "тикер", "название", "значение",
+                    "…", "...", "или ")
+    if any(tok in name_l for tok in _HINT_TOKENS):
+        return None
+    # «несколько» в строке Бумага или несколько блоков Бумага => отложить (defer)
+    multi = len(distinct) >= 2 or "нескольк" in name_l or name_l.strip() == "несколько"
+    empty_name = (name_l in ("", "нет", "-", "—", "none", "не указано", "\"\"")
+                  or name_l.strip() == "несколько")
+    if empty_name:
+        # Ни одной реальной бумаги: «несколько» (multi) → чистый defer, «нет» → none.
+        return {"signals": [], "bonds": [], "multi": multi}
+    short = bool(rationale and "шорт" in rationale.lower())
+    target = _num_or_none(price) if price and price.lower() not in ("нет", "-", "—") else None
+    target_pct = _num_or_none(pct) if pct and pct.lower() not in ("нет", "-", "—") else None
+    hz = (horizon or "").strip()
+    if not hz or hz.lower() in ("нет", "-", "—", "не указано", "none"):
+        hz = None
+    # тикер из строки Бумага: компактный латинно-цифровой код (SBER, X5) — это тикер;
+    # иначе ищем вшитый 4-6-буквенный латинский токен, если внутри нет пробела.
+    ticker_guess = ""
+    nm = (name or "").strip()
+    if nm and " " not in nm and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,4}", nm):
+        ticker_guess = nm.upper()
+    else:
+        m = re.search(r"[A-Z]{4,6}", nm.upper())
+        if m and " " not in nm:
+            ticker_guess = m.group()
+    sig = {"name": name, "ticker": ticker_guess, "target": target,
+           "target_pct": target_pct, "direction": "short" if short else "long",
+           "stop": None, "horizon": hz, "dividend": None,
+           "quote": (rationale or name or "")[:300]}
+    return {"signals": [sig], "bonds": [], "multi": multi}
+
+
+def _race_call(backend, content):
+    """Один удар гонки. backend 'lm' — LM Studio qwen3.6 (CoT-рамблинг, см. AGENTS).
+    'omni' — OmniRouter: перебор RACE_OMNI_COMBOS по RACE_OMNI_ATTEMPTS попыток на
+    каждый — устойчив к транзитному 503/'Maximum combo retry limit reached' (замер 30.09:
+    весь auto/* пул мог лежать; каждый новый удар заново роллит пул провайдеров).
+    Пробиваем к первому HTTP-200; остальные комбо — только если предыдущие бросили."""
+    if backend == "lm":
+        return llm.llm_chat(content, max_tokens=config.RACE_MAX_TOKENS, temperature=0.0,
+                            model=config.RACE_MODEL_LM)
+    combos = list(getattr(config, "RACE_OMNI_COMBOS", None)) or [config.RACE_MODEL_OMNI]
+    if config.RACE_MODEL_OMNI and config.RACE_MODEL_OMNI not in combos:
+        combos.insert(0, config.RACE_MODEL_OMNI)
+    last_err = None
+    for combo in combos:
+        try:
+            return llm.omni_chat(content, model=combo,
+                                 max_tokens=config.RACE_MAX_TOKENS, temperature=0.0,
+                                 attempts=config.RACE_OMNI_ATTEMPTS)
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err if last_err else RuntimeError("omni race: нет комбо")
+
+
+def extract_one(message_text, prompt=None):
+    """Гонка извлечения ОДНОЙ бумаги текстом: параллельно qwen3.6 и Omni, первый
+    валидный по формату ответ побеждает, проигравший отменяется.
+    -> (extraction_dict|None, backend|None). None — оба бэкенда не дали формата
+    (тогда вызывающий падает на старый JSON-путь)."""
+    content = (prompt or EXTRACT_PROMPT_VARIANTS["default"]).format(message=message_text) \
+        if "{message}" in (prompt or "") else \
+        f"СООБЩЕНИЕ:\n{message_text}\n\n{prompt or EXTRACT_PROMPT_VARIANTS['default']}"
+    forced = config.RACE_BACKEND
+    if forced in ("lm", "omni"):
+        backends = [forced]
+    else:
+        backends = ["lm", "omni"]
+        # omni живёт только если роутер включён и есть ключ — иначе гонка в один бэкенд
+        # (форсированный RACE_BACKEND не фильтруем: калибровка/отладка зовёт бэкенд напрямую)
+        if "omni" in backends and not (config.TEXT_BACKEND == "omni" and config.OMNI_KEY):
+            backends.remove("omni")
+    if not backends:
+        backends = ["lm"]
+    metrics.inc("race_runs")
+    ex = ThreadPoolExecutor(max_workers=len(backends), thread_name_prefix="race")
+    futs = {ex.submit(_race_call, b, content): b for b in backends}
+    winner = None
+    try:
+        try:
+            for fut in as_completed(futs, timeout=config.RACE_TIMEOUT):
+                b = futs[fut]
+                try:
+                    raw = fut.result()
+                except Exception:
+                    metrics.inc("race_backend_errors")
+                    continue
+                parsed = parse_race_answer(raw)
+                if parsed is not None:
+                    metrics.inc("race_win_" + ("lm36" if b == "lm" else "omni"))
+                    winner = (parsed, b)
+                    break
+        except FuturesTimeout:
+            metrics.inc("race_timeout")
+    finally:
+        for f in futs:
+            f.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
+    return winner if winner else (None, None)
+
+
+def _isin_from_name(name, bond_map):
+    """Название облигации → ISIN через каталог MOEX (temp/bond_map.json). Пусто, если
+    не нашли. Сетевой прогрев каталога делает MOEX-трек; здесь только чтение кэша."""
+    try:
+        from lib import bond_coupons as bc
+        secid = bc.find_secid(name, bond_map)
+        if secid:
+            return (bond_map.get(secid) or {}).get("isin") or ""
+    except Exception:
+        pass
+    return ""
+
+
+def extract_bonds(message_text):
+    """Bond-ветка: ISIN по regex из текста + названия быстрым вызовом модели, для
+    названия без ISIN — поиск по каталогу MOEX. -> [{'name','isin','coupon_note'}]."""
+    bonds, seen = [], set()
+    up = message_text.upper()
+    for isin in dict.fromkeys(re.findall(r"\bRU\d{2}[A-Z0-9]{8}\b", up)):
+        seen.add(isin)
+        bonds.append({"name": "", "isin": isin, "coupon_note": ""})
+    # названия — быстрый единственный бэкенд (LM), JSON не просим
+    try:
+        raw = llm.llm_chat(BONDS_PROMPT.format(message=message_text),
+                           max_tokens=config.RACE_MAX_TOKENS, temperature=0.0)
+    except Exception as e:
+        metrics.inc("bond_extract_errors")
+        print(f"    [bonds] быстрый вызов не удался: {type(e).__name__}: {e}", flush=True)
+        return bonds
+    bond_map = {}
+    names_cache_needed = bool(re.search(r"облигаци|офз|купон", up, re.IGNORECASE))
+    for line in raw.splitlines():
+        low = line.lower()
+        if not low.startswith("облигация"):
+            continue
+        val = line.split(":", 1)[1] if ":" in line else line
+        parts = [p.strip() for p in val.split("|")]
+        nm = parts[0] if parts else ""
+        if nm.lower() in ("нет", "-", "—", "none", ""):
+            continue
+        isin = ""
+        for p in parts[1:]:
+            m = re.search(r"RU\d{2}[A-Z0-9]{8}", p.upper())
+            if m:
+                isin = m.group()
+                break
+        note = ""
+        for p in parts:
+            if p.lower().startswith("купон:"):
+                note = p.split(":", 1)[1].strip()
+        if not isin and nm:
+            if not bond_map and names_cache_needed:
+                try:
+                    from lib import bond_coupons as bc
+                    bond_map = bc.load_bond_map()
+                except Exception:
+                    bond_map = {}
+            isin = _isin_from_name(nm, bond_map)
+        key = isin or nm.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        bonds.append({"name": nm, "isin": isin, "coupon_note": note})
+    return bonds
+
+
+def select_prompt_variant(text, decision):
+    """Выбор варианта извлекающего промпта. 🔴 ЗАМЕР 30.09 (temp/prompt_lab.py): вариант
+    «example» с заполненным образцом заставляет qwen3.6 КОПИРОВАТЬ значения примера в
+    чужое сообщение (в текст про Сбербанк модель выдала «Бумага: Лукойл, Цена 8500» —
+    фиктивный сигнал). Поэтому всегда берём «default» (без конкретного образца).
+    Точный роутинг через Laya-choice — следующий шаг, когда будет живой надёжный бэкенд.
+    Но когда быстрый decision-слой уверенно распознал РОВНО ОДНОГО эмитента (канон-тикер
+    из $/# или _ISSUER_STEMS), его ИМЯ — надёжный сигнал: подкрепляем промпт этим тикером,
+    чтобы мелкая генеративная нога не галлюцинировала название и не ветвила один сигнал в
+    «несколько». Числа (цена/%/горизонт) по-прежнему ТОЛЬКО из текста."""
+    prompt = EXTRACT_PROMPT_VARIANTS["default"]
+    if decision and decision.get("count") == "one":
+        iss = decision.get("issuers") or []
+        if len(iss) == 1 and iss[0]:
+            prompt += ("\n\nУточнение классификатора: в этом сообщении РОВНО ОДНА бумага, "
+                       "эмитент — {0}. Впиши это название/тикер в строку «Бумага»; числа "
+                       "(цена, проценты, горизонт) бери только из текста сообщения."
+                       ).format(iss[0])
+    return prompt
+
+
+def _signal_from_name(name):
+    """Минимальный сигнал по подтверждённому классификатором канон-тикеру/имени (без
+    цен—только идентичность бумаги). Нужен, чтобы болтовня/пустой ответ слабой генеративной
+    ноги НЕ ронял классификаторно-подтверждённый одиночный сигнал."""
+    return {"name": name, "ticker": name, "target": None, "target_pct": None,
+            "direction": "long", "stop": None, "horizon": None, "dividend": None,
+            "quote": ""}
+
+
+def laya_extract(message_text):
+    """Текстовая ветка: Laya-решение → bond-ветка + гонка-извлечение одной акции.
+    -> 'deferred' (несколько бумаг) | None (laya/race не справились, нужен старый
+    JSON-путь) | {'signals':[...], 'bonds':[...]} (успех, можно на судью/коммит)."""
+    if not laya.available():
+        # plan §5: Laya недоступна/таймаут → НЕ гоняем keyword+race, а сразу на старый
+        # полный JSON-агент (метрикy laya_unavailable_fallback ставит laya.available()).
+        return None
+    decision = decide(message_text)
+    metrics.inc("laya_decide_" + decision["source"])
+    if decision["multi"]:
+        return "deferred"
+    bonds = extract_bonds(message_text) if decision["bonds"] else []
+    if not decision["stocks"]:
+        # облигации есть или ничего — акций не извлекаем
+        return {"signals": [], "bonds": bonds, "multi": False}
+    # Не гоняем генеративную ногу на безымянном тексте. Если decision-слой НЕ распознал
+    # ни одного эмитента/тикера (keyword-канал пуст), а «stocks» дала только Laya — на шуме
+    # («скучный рынок, никаких идей») слабая модель породит галлюцинацию названия вместо
+    # «нет». Без именованной бумаги извлекать нечего → считаем отсутствие сигнала.
+    if not decision.get("issuers"):
+        return {"signals": [], "bonds": bonds, "multi": False}
+    prompt = select_prompt_variant(message_text, decision)
+    extraction, backend = extract_one(message_text, prompt=prompt)
+    # Классификатор подтвердил РОВНО ОДНУ бумагу — он и есть арбитр идентичности; болтовня
+    # слабой генеративной ноги (несколько блоков / «несколько» / кириллический тикер / пустой
+    # ответ) НЕ должна ронять валидный одиночный сигнал в defer/None.
+    iss = decision.get("issuers") or []
+    known = iss[0] if (decision.get("count") == "one" and len(iss) == 1) else None
+    if extraction is None:
+        if known:
+            metrics.inc("laya_race_repair_single")
+            extraction = {"signals": [_signal_from_name(known)], "bonds": [], "multi": False}
+        else:
+            metrics.inc("laya_race_fallback")
+            return None
+    elif extraction.get("multi"):
+        # Единственный арбитр defer — decision-слой (он выше вернул 'deferred' для
+        # keyword-подтверждённого «несколько»). «Multi» от генеративной ноги на
+        # классификаторно ОДИНОЧНОМ сообщении — фантом модели, а НЕ реальный defer.
+        if extraction.get("signals"):
+            extraction = dict(extraction)
+            extraction["multi"] = False
+        elif known:
+            metrics.inc("laya_race_repair_single")
+            extraction = {"signals": [_signal_from_name(known)], "bonds": [], "multi": False}
+        else:
+            return "deferred"
+    # Канон-тикер подтверждённого эмитента поверх искажённого («МГНТ») или пустого.
+    if known and extraction.get("signals"):
+        s0 = extraction["signals"][0]
+        if (s0.get("ticker") or "").upper() != known:
+            s0["ticker"] = known
+    extraction["bonds"] = bonds
+    extraction["backend"] = backend
+    return extraction

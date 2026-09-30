@@ -11,6 +11,10 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 from lib import agent, config, metrics, stages, working  # noqa: E402
 
+# Тест проверяет старый JSON-путь (агент extract_signals → судья). Laya/race ветку
+# глушим: у неё свой офлайн-регресс tests/test_laya_decide.py.
+config.LAYA_ENABLED = False
+
 config.WORKING_FILE = "temp/policy_test/working_judge.json"
 config.LOCK_FILE = "temp/policy_test/working_judge.lock"
 config.METRICS_FILE = "temp/policy_test/metrics_judge.json"

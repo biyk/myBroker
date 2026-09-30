@@ -7,6 +7,8 @@
 -- ========== НАСТРОЙКА ЛИНИЙ ==========
 local Levels = {
     { level = 395.6, color = RGB(0, 200, 0),     date_start = 20260803, date_end = 20270803 },
+    { level = 414.55, color = RGB(0, 200, 0), date_start = 20260925, date_end = 20261023 }, -- auto sid=1091622-1
+    { level = 282.4, color = RGB(255, 0, 0), date_start = 20260925, date_end = 20261023 }, -- auto sid=1091622-1
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========

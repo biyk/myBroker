@@ -43,12 +43,12 @@ backup_needed = os.path.exists(cache_file)
 if backup_needed:
     shutil.copy2(cache_file, cache_file + ".bak")
 
-# формат moex/price_cache.py: JSON-словарь {"ticker": ..., "price": ..., "date": ...}
+# формат lib/moex/price_cache.py: JSON-словарь {"ticker": ..., "price": ..., "date": ...}
 with open(cache_file, "w", encoding="utf-8") as f:
     json.dump({"ticker": TICKER, "price": 285.5, "date": str(date.today())}, f)
 
 r = subprocess.run(
-    [sys.executable, "get_moex_data.py", "--json", TICKER],
+    [sys.executable, "-m", "lib.get_moex_data", "--json", TICKER],
     capture_output=True, text=True, encoding="utf-8", timeout=20
 )
 check("get_moex_data.py --json exit 0 (кэш)", r.returncode == 0,
@@ -67,7 +67,7 @@ check("JSON: ключ 'cached'",    data.get("cached") is True,     str(data))
 
 # ── 2. get_moex_data.py (без --json): человекочитаемый режим сохранён ──────────
 r2 = subprocess.run(
-    [sys.executable, "get_moex_data.py", TICKER],
+    [sys.executable, "-m", "lib.get_moex_data", TICKER],
     capture_output=True, text=True, encoding="utf-8", timeout=20
 )
 check("human-readable: exit 0 (кэш)", r2.returncode == 0)
@@ -83,7 +83,7 @@ metrics._counters.clear()
 # get_cached_price вернёт 285.5 — fetch_price должен вернуть float без subprocess
 from unittest.mock import patch  # noqa: E402
 
-import moex.price_cache as mpc  # noqa: E402
+import lib.moex.price_cache as mpc  # noqa: E402
 orig_get = mpc.get_cached_price
 
 def fake_get(t):
@@ -119,11 +119,8 @@ finally:
     mpc.get_cached_price = orig_get2
 
 # ── 5. check_signal.py fetch_price: TimeoutExpired ────────────────────────────
-# импорт через importlib, чтобы не выполнять run()
-import importlib.util as ilu  # noqa: E402
-spec = ilu.spec_from_file_location("check_signal", "check_signal.py")
-cs = ilu.module_from_spec(spec)
-spec.loader.exec_module(cs)
+# импорт обычный (модуль в пакете lib): run() не выполняется — он под __main__
+from lib import check_signal as cs  # noqa: E402
 
 try:
     subprocess.run = fake_run_timeout

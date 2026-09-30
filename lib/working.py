@@ -28,7 +28,8 @@ def _now():
 
 
 def _empty():
-    return {"meta": {"created": _now(), "updated": _now()}, "signals": [], "bonds": [], "processed_msg_ids": []}
+    return {"meta": {"created": _now(), "updated": _now()}, "signals": [], "bonds": [],
+            "processed_msg_ids": [], "deferred_msg_ids": []}
 
 
 def load():
@@ -39,7 +40,7 @@ def load():
     # файл правят руками, и он уже пережил не один сбой: отсутствующий ключ не должен
     # ронять каждую запись на KeyError ('meta' ловил именно так)
     data.setdefault("meta", {"created": _now(), "updated": _now()})
-    for key in ("signals", "bonds", "processed_msg_ids"):
+    for key in ("signals", "bonds", "processed_msg_ids", "deferred_msg_ids"):
         data.setdefault(key, [])
     return data
 
@@ -56,6 +57,27 @@ def is_processed(msg_id):
     return msg_id in load().get("processed_msg_ids", [])
 
 
+def is_deferred(msg_id):
+    """Отложено ли сообщение (Laya/prompt помечают его как «несколько бумаг»)."""
+    return any(d.get("id") == msg_id for d in load().get("deferred_msg_ids", []))
+
+
+def add_deferred(msg_id, reason, date=""):
+    """Отложить сообщение: НЕ обрабатывать сейчас, записать id с причиной для
+    последующего прохода другой модель/алгоритмом. Идемпотентно по msg_id."""
+    with Locked():
+        data = load()
+        deferred = data.setdefault("deferred_msg_ids", [])
+        if any(d.get("id") == msg_id for d in deferred):
+            return False
+        deferred.append({"id": msg_id, "reason": reason, "date": date})
+        data["meta"].setdefault("deferred_count", 0)
+        data["meta"]["deferred_count"] = len(deferred)
+        _save_unlocked(data)
+    metrics.inc("messages_deferred")
+    return True
+
+
 def _next_sid(data, msg_id):
     """Уникальный id сигнала внутри сообщения (по нему потом обновляем status)."""
     used = 0
@@ -69,31 +91,70 @@ def _next_sid(data, msg_id):
     return f"{msg_id}-{used + 1}"
 
 
+def _merge_level(existing, incoming, fields):
+    """Слияние вариант B: дополняем ПУСТЫЕ поля значениями из нового прохода,
+    не затирая уже заданное. Возвращает True, если реально что-то дописали."""
+    changed = False
+    for f in fields:
+        cur = existing.get(f)
+        new = incoming.get(f)
+        if (cur is None or cur == "") and new not in (None, ""):
+            existing[f] = new
+            changed = True
+    return changed
+
+
 def commit(msg_id, date, extraction, source, verified=True):
-    """Лочит файл, дедуплицирует по (msg_id+ticker+name / msg_id+isin), дописывает
-    signals/bonds и помечает msg_id обработанным (пустые сообщения — тоже)."""
+    """Лочит файл, дедуплицирует по (msg_id+ticker+name / msg_id+isin) и дописывает
+    signals/bonds, помечая msg_id обработанным (пустые сообщения — тоже).
+    🔴 Вариант B: повторный проход по тому же ключу НЕ отбрасывается, а сливается
+    поле-по-полю (текст дал таргет, фото дало стоп -> обе цифры в одной записи).
+    `verified` — консервативное И по обоим проходам; если слияние принесло новый
+    уровень, незакрытый сигнал возвращается в pending, чтобы финал его применил."""
     with Locked():
         data = load()
-        existing_sig = {(s["msg_id"], s.get("ticker"), s.get("name")) for s in data["signals"]}
+        sig_index = {(s["msg_id"], s.get("ticker"), s.get("name")): s for s in data["signals"]}
         for sig in extraction.get("signals", []):
             key = (msg_id, sig.get("ticker"), sig.get("name"))
-            if key in existing_sig:
-                metrics.inc("signals_deduped")
+            existing = sig_index.get(key)
+            if existing is not None:
+                # судья финальный: непроверенный проход понижает флаг, проверенный — нет
+                new_verified = bool(existing.get("verified")) and bool(verified)
+                changed = _merge_level(existing, sig, ("target", "target_pct", "stop",
+                                                       "dividend", "horizon", "direction", "quote"))
+                if new_verified != bool(existing.get("verified")):
+                    existing["verified"] = new_verified
+                    changed = True
+                if changed and existing.get("status") not in (None, "pending", "lock_timeout"):
+                    # пришли новые уровни после того, как сигнал уже применён -> повтор
+                    existing["status"] = "pending"
+                metrics.inc("signals_merged")
                 continue
             sig = dict(sig)
             sig.update({"sid": _next_sid(data, msg_id), "msg_id": msg_id, "date": date,
                         "source": source, "verified": verified, "status": "pending"})
             data["signals"].append(sig)
+            sig_index[key] = sig
             metrics.inc("signals_committed")
-        existing_bond = {(b["msg_id"], b.get("isin") or b.get("name")) for b in data["bonds"]}
+        bond_index = {(b["msg_id"], b.get("isin") or b.get("name")): b for b in data["bonds"]}
         for bond in extraction.get("bonds", []):
             key = (msg_id, bond.get("isin") or bond.get("name"))
-            if key in existing_bond:
-                metrics.inc("bonds_deduped")
+            existing = bond_index.get(key)
+            if existing is not None:
+                new_verified = bool(existing.get("verified")) and bool(verified)
+                changed = _merge_level(existing, bond, ("isin", "coupon_note"))
+                if not existing.get("isin") and bond.get("isin"):
+                    existing["isin"] = bond["isin"]
+                    changed = True
+                if new_verified != bool(existing.get("verified")):
+                    existing["verified"] = new_verified
+                    changed = True
+                metrics.inc("bonds_merged")
                 continue
             bond = dict(bond)
             bond.update({"msg_id": msg_id, "date": date, "source": source, "verified": verified})
             data["bonds"].append(bond)
+            bond_index[key] = bond
             metrics.inc("bonds_committed")
         # сообщение считается обработанным ВСЕГДА, а не только когда из него что-то
         # вытащили: иначе пустые сообщения (скрин без тикеров, оффтоп) заново

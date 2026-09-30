@@ -19,20 +19,27 @@ def load_env():
 
 load_env()
 
-# --- LM Studio (только распознавание картинок/PDF) ---
+# --- LM Studio (одна модель; и зрение, и фолбэк текста идут на неё) ---
+# 🔴 Фолбэк-цепочки по разным моделям больше нет: LM при свопе моделей читает
+# 20+ ГБ .gguf с диска и грузит винт. Владелец оптимизировал qwen3.6-35b-a3b —
+# она и есть единственная. При ошибке — те же попытки, та же модель.
 LM_URL = os.getenv("LM_URL", "http://192.168.1.105:1234/v1/chat/completions")
 LM_MODELS_URL = os.getenv("LM_MODELS_URL", "http://192.168.1.105:1234/v1/models")
 MODEL_PRIMARY = os.getenv("LM_MODEL", "qwen/qwen3.6-35b-a3b")
-MODEL_FALLBACK = os.getenv("LM_MODEL_FALLBACK", "qwen3.5-9b-uncensored-hauhaucs-aggressive")
+LM_ATTEMPTS = int(os.getenv("LM_ATTEMPTS", "3"))   # попыток с ОДНОЙ моделью
 LM_CONNECT_TIMEOUT = 15
 LM_READ_TIMEOUT = 600
-MAX_LM_ATTEMPTS = 5
+MAX_LM_ATTEMPTS = LM_ATTEMPTS   # совместимость со старыми ссылками
 
 # --- OmniRouter (текстовые модели: агент-извлекатель и судья) ---
+# 🔴 ОДНА МОДЕЛЬ: при падении Omni после N попыток текст уходит сразу в LM Studio.
+# OMNI_MODEL_ALT (`auto/best-reasoning`) убрана: она хуже по качеству на текстовых
+# промптах (см. AGENTS.md: 50-90с, 503 в 2 из 3, пропущенные таргеты) и жрёт
+# таймауты по-детски. `text_chat` делает ровно attempts ударов в OMNI_MODEL,
+# после чего — llm_chat на LM Studio.
 OMNI_BASE = os.getenv("OMNI_URL", "http://192.168.1.103:20128/v1")
 OMNI_KEY = os.getenv("OMNI_KEY", "")
 OMNI_MODEL = os.getenv("OMNI_MODEL", "auto/tools")
-OMNI_MODEL_ALT = os.getenv("OMNI_MODEL_ALT", "auto/best-reasoning")
 OMNI_CONNECT_TIMEOUT = 15
 OMNI_READ_TIMEOUT = 300
 # У auto/tools размышления дают 30с вместо 2с, повторяющиеся петли без JSON и
@@ -60,8 +67,50 @@ JUDGE_CORRECTION_ALERT = float(os.getenv("JUDGE_CORRECTION_ALERT", "0.10"))
 # omni = агент/судья на OmniRouter, картинки — LM Studio;  lm = всё на LM Studio
 TEXT_BACKEND = os.getenv("TEXT_BACKEND", "omni" if OMNI_KEY else "lm")
 
+# --- Гонка извлечения (кто первый валидно ответит текстом — тот и чемпион) ---
+# Бенчмарк 30.09: qwen3.6 не умеет JSON (8/10 ошибок «нет/незакрытый JSON»), но
+# быстрая; qwen3.8 — лажа (LM ReadTimeout почти везде); Omni живой но иногда
+# ложится на 300с. Вывод: гоним qwen3.6-vs-Omni параллельно, ответ — ТЕКСТом по
+# фиксированному формату (не JSON), парсит parse_race_answer. Кто первый дал
+# валидный по формату ответ — тот и победил, вторая нить отменяется.
+# Конкурент №1 (LM) для ТЕКСТОВОЙ ноги гонки — СВОЯ модель, НЕ MODEL_PRIMARY
+# (qwen3.6 заточена под зрение и reasoning-by-default: CoT-рамблинг обрезается до
+# 5-строчного ответа → парсер не видит формата). Замер 30.09: non-CoT phi-3-mini на
+# боевом промпте даёт чистые 5 строк, 5/5 валидных, без CoT. Зрение по-прежнему на
+# MODEL_PRIMARY — этот id трогает только текстовую ногу гонки.
+RACE_MODEL_LM = os.getenv("RACE_MODEL_LM", "phi-3-mini-3.8b-instructiontuned-alpaca")  # конкурент №1 (LM, non-CoT)
+# Конкурент №2 (Omni) — СВОЙ комбо, не общий OMNI_MODEL: замер 30.09 показал, что роутер
+# больше НЕ принимает 'auto/tools' (HTTP 400 Unknown built-in auto combo). Валидный и
+# надёжный на тексте — 'auto/fast' (список комбо: GET /models → auto/fast, auto/chat, …).
+# Даёт чистый текстовый формат без CoT-рамблинга (в отличие от LM qwen3.6).
+RACE_MODEL_OMNI = os.getenv("RACE_MODEL_OMNI", "auto/fast")
+# Устойчивость гонки к транзитному 503 роутера (замер 30.09: 'Maximum combo retry
+# limit reached' на всём auto/* пуле). Одна нога перебирает НЕСКОЛЬКО комбо и по
+# N попыток на каждое — каждый новый HTTP-удар заново роллит пул провайдеров, ловя
+# окно, когда.capacity освободилась. Через запятые, по приоритету.
+RACE_OMNI_COMBOS = [c.strip() for c in os.getenv(
+    "RACE_OMNI_COMBOS", "auto/fast,auto/chat,auto/reasoning").split(",") if c.strip()]
+RACE_OMNI_ATTEMPTS = int(os.getenv("RACE_OMNI_ATTEMPTS", "2"))   # попыток на каждый комбо
+RACE_MAX_TOKENS = int(os.getenv("RACE_MAX_TOKENS", "350"))          # жёсткий потолок — меньше болтовни
+RACE_TIMEOUT = int(os.getenv("RACE_TIMEOUT", "240"))                # общий бюджет гонки на 1 сообщение, сек
+# Принудительный выбор бэкенда в обход гонки: "" = гонка, "omni"/"lm" = только он
+RACE_BACKEND = os.getenv("RACE_BACKEND", "")
+
+# --- Laya: мгновенный decision-слой (не генерирует текст, а отвечает на типизированные
+# вопросы noul/choice за один forward-pass ~30-500мс). Живёт в своём .venv-laya (torch+
+# transformers), общаемся через постоянный worker-процесс stdin/stdout JSON-линиями
+# (lib/laya.py), чтобы не пачкать глобальный Python и не гонять HTTP-сервер.
+LAYA_ENABLED = os.getenv("LAYA_ENABLED", "1") == "1"
+LAYA_PYTHON = os.getenv("LAYA_PYTHON", os.path.join(ROOT, ".venv-laya", "Scripts", "python.exe"))
+LAYA_WORKER = os.path.join(ROOT, "lib", "laya_worker.py")
+LAYA_MODEL = os.getenv("LAYA_MODEL", "multilingual")   # русский текст → laya-multilingual
+LAYA_TIMEOUT = int(os.getenv("LAYA_TIMEOUT", "20"))    # ждём ответ worker'а, сек
+LAYA_MIN_CONFIDENCE = float(os.getenv("LAYA_MIN_CONFIDENCE", "0.0"))  # 0 = gating выключен (чекпойнты over-confident as shipped)
+
 # --- пайплайн ---
-MAX_AGENTS = int(os.getenv("MAX_AGENTS", "2"))   # потоков-агентов; зрение всегда строго последовательное
+MAX_AGENTS = int(os.getenv("MAX_AGENTS", "2"))   # одновременно РАБОТАЮЩИХ агентов;
+# нитей в пуле вдвое больше — LM-вејтеры (через _lm_lock) освобождают слот и не
+# считаются активными; зрение и текстовый фолбэк на LM всегда строго по очереди.
 PRICE_PAUSE = 5         # пауза между запросами цен, бан MOEX недопустим
 PRICE_CACHE_KEEP_DAYS = 1   # TTL кэша цен = 1 день, всё старше — мусор
 EXPORT_DIR = os.path.join(ROOT, "export")

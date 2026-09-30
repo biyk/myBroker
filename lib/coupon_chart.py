@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 Генератор HTML-страницы с накопительным графиком купонных выплат.
-Использует bond_coupons.py для расчёта купонов по портфелю bonds.txt.
+Использует lib/bond_coupons.py для расчёта купонов по портфелю bonds.txt.
 
 Запуск:
-    python coupon_chart.py                # горизонт 12 месяцев
-    python coupon_chart.py --months 24    # горизонт 24 месяца
+    python -m lib.coupon_chart                # горизонт 12 месяцев
+    python -m lib.coupon_chart --months 24    # горизонт 24 месяца
 Результат:
     coupons_chart.html
 """
@@ -16,7 +16,10 @@ sys.stdin.reconfigure(encoding='utf-8', errors='replace')
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-from bond_coupons import (
+# корень проекта на sys.path: запуск и `python -m lib.coupon_chart`, и по пути
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from lib.bond_coupons import (
     parse_bonds_txt, load_bond_map, find_secid,
     load_coupon_cache, save_coupon_cache, fetch_bond_coupon,
     compute_coupon_dates,
@@ -394,8 +397,26 @@ render(TODAY, HORIZON_END);
 """
 
 
+def build_html(events, months_ahead=12):
+    """Собрать HTML-строку графика по событиям (без записи на диск и без браузера)."""
+    html = HTML_TEMPLATE.replace("__EVENTS__", json.dumps(events, ensure_ascii=False))
+    html = html.replace("__TODAY__", date.today().isoformat())
+    horizon = (date.today() + timedelta(days=months_ahead * 31)).isoformat()
+    html = html.replace("__HORIZON__", horizon)
+    return html
+
+
+def write_html(events, months_ahead=12, out_path=None):
+    """Записать coupons_chart.html; возвращает абсолютный путь. Без webbrowser —
+    вызывается из пайплайна; авто-открытие окна остаётся только в main()."""
+    out = out_path or os.path.abspath("coupons_chart.html")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(build_html(events, months_ahead))
+    return out
+
+
 def main():
-    parser = argparse.ArgumentParser(description="HTML-график купонных выплат")
+    parser = argparse.ArgumentParser(prog="python -m lib.coupon_chart", description="HTML-график купонных выплат")
     parser.add_argument("--months", type=int, default=12, help="Горизонт в месяцах (по умолчанию 12)")
     args = parser.parse_args()
 
@@ -403,14 +424,7 @@ def main():
     total = sum(e["amount"] for e in events)
     print(f"\nИтого выплат за {args.months} мес.: {total:,.2f} ₽".replace(",", " "))
 
-    html = HTML_TEMPLATE.replace("__EVENTS__", json.dumps(events, ensure_ascii=False))
-    html = html.replace("__TODAY__", date.today().isoformat())
-    horizon = (date.today() + timedelta(days=args.months * 31)).isoformat()
-    html = html.replace("__HORIZON__", horizon)
-
-    out = os.path.abspath("coupons_chart.html")
-    with open(out, "w", encoding="utf-8") as f:
-        f.write(html)
+    out = write_html(events, args.months)
     print(f"Сохранено: {out}")
     try:
         webbrowser.open("file:///" + out.replace("\\", "/"))

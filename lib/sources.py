@@ -7,7 +7,7 @@ from datetime import datetime
 import requests
 
 from . import attachments, config, metrics
-from moex.helpers import load_env
+from lib.moex.helpers import load_env
 
 
 def _norm_text(raw):

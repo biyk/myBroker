@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from instruments import INSTRUMENT_MAP
+from .instruments import INSTRUMENT_MAP
 
 # разговорные/латинские названия → тикер MOEX (ключи — в нижнем регистре)
 ALIASES = {
@@ -186,6 +186,14 @@ def resolve_verbose(name, ticker=""):
     """-> (тикер, причина). Причина нужна, чтобы unresolved был починяемым:
     'non-equity' правится чёрным списком, 'unknown-code' — справочником, а
     'no-match' — алиасом в ALIASES."""
+    # Defensive: legacy working.json (old JSON-agent) sometimes stored a numeric
+    # price in the `ticker` field (e.g. {"name":"\u0414\u0438\u0430\u0441\u043e\u0444\u0442","ticker":1300}).
+    # Coerce to str so a junk numeric code simply falls through to name-based
+    # resolution instead of crashing `.upper()`; `name` gets the same guard.
+    if not isinstance(ticker, str):
+        ticker = "" if ticker is None else str(ticker)
+    if not isinstance(name, str):
+        name = "" if name is None else str(name)
     raw = (ticker or "").upper().strip()
     # тип акции из имени — сквозной признак, применяется к результату НА ЛЮБОМ
     # шаге ниже (алиас/точное/токен/нечёткое/явный тикер), а не только там, где

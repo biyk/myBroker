@@ -1,8 +1,13 @@
 import io
+import os
 import subprocess
 import sys
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+
+# Офлайн-сuit не должен трогать torch/Laya worker: глушим decision-слой на уровне env
+# (config читает его при импорте в каждом дочернем процессе). У laya/race свой офлайн-тест.
+os.environ["LAYA_ENABLED"] = "0"
 
 OFFLINE = [
     "tests/test_tickers.py",
@@ -13,11 +18,17 @@ OFFLINE = [
     "tests/test_judge_gate.py",
     "tests/test_judge_risk.py",
     "tests/test_working_commit.py",
+    "tests/test_produce_phase.py",
+    "tests/test_final_phase.py",
+    "tests/test_lm_wait_slot.py",
     "tests/test_targets_lock.py",
     "tests/test_sweep_expired.py",
     "tests/test_roundtrip_all_targets.py",
     "tests/test_cache_name.py",
     "tests/test_prune.py",
+    "tests/test_laya_decide.py",
+    "tests/test_extract_calibrate.py",
+    "tests/test_extract_e2e_offline.py",
     "tests/verify_targets.py",
 ]
 

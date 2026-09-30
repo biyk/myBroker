@@ -1,6 +1,8 @@
 import sys, os, json, subprocess
+# корень проекта на sys.path: запуск и `python -m lib.bond_coupons`, и по пути
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from datetime import datetime, date, timedelta
-from moex.helpers import load_env
+from lib.moex.helpers import load_env
 
 sys.stdin.reconfigure(encoding='utf-8', errors='replace')
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -188,7 +190,7 @@ def compute_coupon_dates(info, date_from=None):
 
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="Расчёт купонных выплат по облигациям")
+    parser = argparse.ArgumentParser(prog="python -m lib.bond_coupons", description="Расчёт купонных выплат по облигациям")
     parser.add_argument("--bond", help="Фильтр по конкретной облигации (название из bonds.txt)")
     parser.add_argument("--week", action="store_true", help="Купоны на этой неделе")
     parser.add_argument("--month", action="store_true", help="Купоны в этом месяце")

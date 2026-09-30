@@ -4,19 +4,20 @@ sys.stdin.reconfigure(encoding='utf-8', errors='replace')
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from moex.helpers import load_env
+from lib.moex.helpers import load_env
 load_env()
 
-from moex.price_cache import get_cached_price, set_cached_price
-from moex.get_data_direct import fetch_price as fetch_direct
-from moex.get_data_proxy import fetch_price as fetch_proxy
-from moex.get_data_requests import fetch_price as fetch_req
-from moex.get_data_requests_proxy import fetch_price as fetch_req_proxy
-from moex.get_data_yahoo import fetch_price as fetch_yahoo
+from lib.moex.price_cache import get_cached_price, set_cached_price
+from lib.moex.get_data_direct import fetch_price as fetch_direct
+from lib.moex.get_data_proxy import fetch_price as fetch_proxy
+from lib.moex.get_data_requests import fetch_price as fetch_req
+from lib.moex.get_data_requests_proxy import fetch_price as fetch_req_proxy
+from lib.moex.get_data_yahoo import fetch_price as fetch_yahoo
 
-LOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "price_cache", ".lock")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOCK_FILE = os.path.join(ROOT, "price_cache", ".lock")
 
 
 def _lock_wait():
@@ -65,7 +66,7 @@ SOURCES = [
 _args = [a for a in sys.argv[1:] if not a.startswith("--")]
 JSON_MODE = "--json" in sys.argv[1:]
 if not _args:
-    print("Usage: python get_moex_data.py [--json] TICKER")
+    print("Usage: python -m lib.get_moex_data [--json] TICKER")
     sys.exit(1)
 
 ticker = _args[0].upper()

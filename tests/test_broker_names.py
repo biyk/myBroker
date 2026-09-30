@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 sys.path.insert(0, ROOT)
 
-from instruments import INSTRUMENT_MAP, in_portfolio, load_broker_tickers  # noqa: E402
+from lib.instruments import INSTRUMENT_MAP, in_portfolio, load_broker_tickers  # noqa: E402
 
 fails = []
 

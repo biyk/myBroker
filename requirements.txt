@@ -9,8 +9,8 @@ requests>=2.31,<3
 # (RequestsDependencyWarning на urllib3 2.6.3 — известная ложная тревога requests 2.32.x)
 urllib3>=2.0,<3
 
-# Обработка изображений (vision backend, analyze_attachments)
+# Обработка изображений (vision backend, lib/attachments.py)
 Pillow>=10.0
 
-# Чтение PDF-слоя (analyze_attachments, fitz = PyMuPDF)
+# Чтение PDF-слоя (lib/attachments.py, fitz = PyMuPDF)
 PyMuPDF>=1.23

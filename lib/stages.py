@@ -4,17 +4,19 @@ STAGE 1 работает в MAX_AGENTS потоков: текст уходит �
 можно), зрение — на LM Studio строго по очереди (лок внутри llm.llm_chat); PDF с
 текстовым слоем до LM вообще не доходят."""
 import os
+import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from instruments import INSTRUMENT_MAP, in_portfolio
-from . import agent, attachments, config, fslock, metrics, prices, targets, tickers, working
+from .instruments import INSTRUMENT_MAP, in_portfolio
+from . import agent, attachments, config, fslock, llm, metrics, prices, targets, tickers, working
 
 
 # ---------------------------------------------------------------- helpers
@@ -114,31 +116,19 @@ def _plate(name, ticker, target, stop, price, mdate, in_pf, added, flag, how="")
 
 # ---------------------------------------------------------------- STAGE 1
 def _process_message(idx, total, msg):
-    """Одно сообщение целиком: вложение -> агент -> судья -> коммит. Возвращает 'done'|'skip'|'fail'."""
+    """Одно сообщение целиком: вложение -> (laya/race для текста | JSON-агент) ->
+    судья -> коммит. Возвращает 'done'|'skip'|'fail'."""
     print(f"[{idx}/{total}] msg_id={msg['id']} ({msg['date']})", flush=True)
     try:
         att_text = _attachment_text(msg) if msg["attachments"] else ""
         combined = (msg["text"] + "\n\n" + att_text).strip()
         if not combined:
             return "skip"
-        with metrics.span("message_total"):
-            extraction = agent.extract_signals(msg["id"], msg["text"], att_text)
-            empty = not extraction.get("signals") and not extraction.get("bonds")
-            if empty:
-                # судья ~95с против ~3с у агента, и тратить его на «тут ничего нет»
-                # смысла мало: проверять нечего. 🔴 Риск: если агент ПРОПУСТИЛ тикер,
-                # судья его уже не догонит — на пустых сообщениях он не думает вовсе.
-                metrics.inc("judge_skipped_empty")
-                verified, final, problems = True, extraction, []
-            else:
-                verified, final, problems = agent.judge_extraction(
-                    msg["text"], att_text, extraction)
-            nsig, nbond = working.commit(msg["id"], msg["date"], final, msg["source"], verified)
-        print(f"    ✓ verified={verified}  сигналов={nsig}  облигаций={nbond}", flush=True)
-        for p in problems:
-            print(f"      [судья] {p}", flush=True)
-        if not verified:
-            metrics.inc("messages_committed_unverified")
+        # единая точка laya/race-ветки + судьи + коммита (_extract_judge_commit)
+        final = _extract_judge_commit(msg, msg["text"], att_text)
+        nsig = len((final or {}).get("signals", []))
+        nbond = len((final or {}).get("bonds", []))
+        print(f"    ✓ сигналов={nsig} облигаций={nbond}", flush=True)
         return "done"
     except Exception as e:
         metrics.inc("messages_failed")
@@ -155,7 +145,9 @@ def run_agent_stage(messages):
         counts = {"done": 0, "skip": 0, "fail": 0}
         todo = []
         for msg in messages:
-            if working.is_processed(msg["id"]):
+            if working.is_processed(msg["id"]) or working.is_deferred(msg["id"]):
+                # отложенные («несколько бумаг») не переигрывать каждый прогон: они
+                # parked в deferred_msg_ids до другого модели/алгоритма
                 metrics.inc("messages_skipped_already_processed")
                 counts["skip"] += 1
             else:
@@ -181,9 +173,289 @@ def run_agent_stage(messages):
     print(f"STAGE 1 готово: обработано={done} пропущено(кэш)={skip} ошибок={fail}", flush=True)
 
 
+# ---------------------------------------------------------------- ПРОИЗВОДСТВО (параллельные треки)
+_STOP = object()          # общий sentinel «очередь закрыта»
+
+# Слоты активных агентов: MAX_AGENTS — это одновременно РАБОТАЮЩИХ (Omni/HTTP),
+# а не ждущих очереди на LM Studio. llm_chat перед блокирующим _lm_lock.acquire()
+# дёргает _release_slot_for_lm() — нить отдаёт слот, и другая нить из пула
+# может поднять след. задачу и уйти на Omni. После LM вызывается
+# _acquire_slot_after_lm() — вернувшийся ждёт, пока для него освободится слот.
+_work_slots: threading.Semaphore | None = None
+_work_holding = threading.local()
+
+
+def _reset_work_slots(n):
+    """Инициализировать семафор на n активных слотов и зарегистрировать хуки llm."""
+    global _work_slots
+    _work_slots = threading.Semaphore(max(1, n))
+    llm.set_lm_wait_hooks(_release_slot_for_lm, _acquire_slot_after_lm)
+
+
+def _worker_slot_acquire():
+    if _work_slots is not None and not getattr(_work_holding, "val", False):
+        _work_slots.acquire()
+        _work_holding.val = True
+
+
+def _worker_slot_release():
+    if _work_slots is not None and getattr(_work_holding, "val", False):
+        _work_slots.release()
+        _work_holding.val = False
+
+
+def _release_slot_for_lm():
+    """Хук перед блокирующим _lm_lock.acquire(): отдать слот активного агента.
+    Для нитей, слот не держивающих (_attach_worker, ручные вызовы) — no-op."""
+    _worker_slot_release()
+
+
+def _acquire_slot_after_lm():
+    """Хук после _lm_lock: если освобождали — встать в очередь за слотом обратно."""
+    _worker_slot_acquire()
+
+
+class _ProduceState:
+    """Потокобезопасный учёт завершённых сообщений: вариант B делает по msg_id два
+    прохода (текст + вложение), но messages_done должен считаться по сообщениям, а не
+    по задачам, иначе метрика раздувается вдвое."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._done_ids = set()
+        self.done = 0
+        self.fail = 0
+
+    def mark_done(self, msg_id):
+        with self._lock:
+            if msg_id in self._done_ids:
+                return
+            self._done_ids.add(msg_id)
+            self.done += 1
+
+    def mark_fail(self):
+        with self._lock:
+            self.fail += 1
+
+
+def _extract_judge_commit(msg, message_text, attachment_text):
+    """Один проход извлечения (текст ИЛИ вложение): агент -> судья -> коммит.
+    Возвращает финальное извлечение (по тикерам из него MOEX-трек греет кэш цен).
+    Для ЧИСТОГО ТЕКСТА (без вложений) включена laya/race ветка: Laya решает "облигации/
+    акции/сколько", bond-ветка вытаскивает ISIN, акция извлекается гонкой текстом.
+    'несколько' → defer (в deferred_msg_ids, не коммитится); провал race → старый JSON-путь."""
+    combined = (message_text + "\n\n" + attachment_text).strip()
+    if not combined:
+        return None
+    with metrics.span("message_total"):
+        extraction = None
+        if not attachment_text and agent.laya_race_enabled():
+            res = agent.laya_extract(message_text)
+            if res == "deferred":
+                working.add_deferred(msg["id"], "laya: несколько бумаг", msg["date"])
+                print(f"      [{msg['id']}] ⏭ отложено: несколько бумаг", flush=True)
+                return None
+            extraction = res
+        if extraction is None:
+            extraction = agent.extract_signals(msg["id"], message_text, attachment_text)
+        empty = not extraction.get("signals") and not extraction.get("bonds")
+        if empty:
+            # судья дорог и на «тут ничего нет» не думает: проверять нечего
+            metrics.inc("judge_skipped_empty")
+            verified, final, problems = True, extraction, []
+        else:
+            verified, final, problems = agent.judge_extraction(
+                message_text, attachment_text, extraction)
+        working.commit(msg["id"], msg["date"], final, msg["source"], verified)
+    for p in problems:
+        print(f"      [{msg['id']}][судья] {p}", flush=True)
+    if not verified:
+        metrics.inc("messages_committed_unverified")
+    return final
+
+
+def _agent_worker(agent_q, ticker_q, moex_enabled, state):
+    """Воркер пула агентов: текст на OmniRouter идёт параллельно (в пределах
+    MAX_AGENTS активных слотов), зрение уже сериализовано _lm_lock в llm. Если
+    Omni падает и текст уходит на LM — нить освобождает свой слот активного
+    агента и встаёт в очередь на LM; в это время слот занимает другая нить."""
+    while True:
+        task = agent_q.get()
+        if task is _STOP:
+            break
+        _worker_slot_acquire()
+        try:
+            msg = task["msg"]
+            try:
+                if task["kind"] == "text":
+                    final = _extract_judge_commit(msg, msg["text"], "")
+                else:
+                    final = _extract_judge_commit(msg, msg["text"], task["recognized"])
+                state.mark_done(msg["id"])
+                if moex_enabled and final:
+                    for sig in final.get("signals", []):
+                        t, _reason = _resolve_ticker(sig)
+                        if t:
+                            ticker_q.put(t)
+            except Exception as e:
+                state.mark_fail()
+                metrics.inc("messages_failed")
+                print(f"    ✗ msg_id={msg['id']} ({task['kind']}): {type(e).__name__}: {e}", flush=True)
+        finally:
+            _worker_slot_release()
+
+
+def _attach_worker(attach_q, agent_q, n_agents):
+    """Трек 2: одна нить разбора вложений. Зрение сериализовано _lm_lock внутри llm,
+    PDF с текстовым слоем LM не трогает. Готовые тексты кладёт в очередь агентов."""
+    while True:
+        item = attach_q.get()
+        if item is _STOP:
+            break
+        msg, att = item
+        label = att[0] if isinstance(att, tuple) else os.path.basename(att)
+        try:
+            if isinstance(att, tuple):        # telegram-источник: уже распознано в sources
+                recognized = att[1]
+                kind = "telegram"
+            else:
+                print(f"    [вложение] {label} ...", flush=True)
+                recognized = attachments.parse_attachment(att, msg["text"][:500])
+                kind = attachments.cached_kind(att)
+            if kind == "vision":
+                metrics.inc("vision_parses")
+            else:
+                metrics.inc("attachment_ready")
+            print(f"    [вложение] ✓ {label} ({len(recognized)} зн.)", flush=True)
+            agent_q.put({"kind": "attach", "msg": msg, "att": att, "recognized": recognized})
+        except Exception as e:
+            metrics.inc("attachment_failures")
+            print(f"    [вложение] ошибка разбора {label}: {e}", flush=True)
+    # трек 1 кладёт _STOP в attach_q последним (после всех текстовых задач), значит
+    # все attach-задачи уже перешли в agent_q -> теперь можно закрывать очередь агентов
+    for _ in range(n_agents):
+        agent_q.put(_STOP)
+
+
+def _warm_bond_cache():
+    """Прогрев кэша купонов по bonds.txt через функции lib.bond_coupons (без сети,
+    если свежий). Вызывается только из MOEX-нити, поэтому сети параллельно нет."""
+    from lib import bond_coupons as bc
+    bond_map = bc.load_bond_map()
+    cache = bc.load_coupon_cache()
+    touched = 0
+    for name, _pos in bc.parse_bonds_txt():
+        secid = bc.find_secid(name, bond_map)
+        if secid and bc.fetch_bond_coupon(secid, cache):
+            touched += 1
+    bc.save_coupon_cache(cache)
+    metrics.inc("bond_cache_warmed", touched)
+
+
+def _moex_prefetch_worker(ticker_q):
+    """Трек 3: ЕДИНСТВЕННЫЙ сетевой потребитель MOEX. Греет кэш купонов, затем берёт
+    тикеры из ticker_q и прогревает price_cache строго последовательно с PRICE_PAUSE.
+    Один потребитель => нет параллельных запросов => нет бана."""
+    from lib.moex.price_cache import get_cached_price
+    try:
+        _warm_bond_cache()
+    except Exception as e:
+        metrics.inc("moex_warm_failures")
+        print(f"  [MOEX] прогрев купонов не удался: {e}", flush=True)
+    fetched_prev = False
+    seen = set()
+    while True:
+        ticker = ticker_q.get()
+        if ticker is _STOP:
+            break
+        if not ticker or ticker in seen:
+            continue
+        seen.add(ticker)
+        if get_cached_price(ticker) is not None:
+            continue                        # уже в кэше — сети нет, пауза не нужна
+        if fetched_prev:
+            time.sleep(config.PRICE_PAUSE)   # между ЖИВЫМИ запросами, бан недопустим
+        try:
+            prices.fetch_price(ticker)
+        except Exception as e:
+            metrics.inc("moex_prefetch_failures")
+            print(f"  [MOEX] префетч {ticker}: {e}", flush=True)
+        fetched_prev = True
+
+
+def run_produce_phase(messages, no_fetch=False):
+    """Три параллельных трека-производителя + пул агентов, барьер join в конце.
+    (1) сообщения -> текстовые задачи; (2) вложения -> разбор -> задачи агентам;
+    (3) MOEX-префетч цен/купонов (один сетевой потребитель). Извлечение по варианту B:
+    текст и каждое вложение — независимые проходы, слияние на коммите."""
+    backend = (f"OmniRouter {config.OMNI_MODEL}" if config.TEXT_BACKEND == "omni"
+               else f"LM Studio {config.MODEL_PRIMARY}")
+    print(f"\n=== ПРОИЗВОДСТВО: {len(messages)} сообщений, активных агентов={config.MAX_AGENTS} "
+          f"(нитей в пуле втрое больше: LM-вејтеры не считаются), текст→{backend}, "
+          f"зрение→LM Studio (сериализовано, одна модель {config.MODEL_PRIMARY}), MOEX→"
+          f"{'выключен (--no-fetch)' if no_fetch else 'префетч'} ===", flush=True)
+    todo = []
+    for msg in messages:
+        if working.is_processed(msg["id"]) or working.is_deferred(msg["id"]):
+            metrics.inc("messages_skipped_already_processed")
+        else:
+            todo.append(msg)
+
+    agent_q = queue.Queue()
+    attach_q = queue.Queue()
+    ticker_q = queue.Queue()
+    state = _ProduceState()
+    moex_enabled = (not no_fetch) and bool(todo)
+
+    moex_thread = None
+    if moex_enabled:
+        moex_thread = threading.Thread(target=_moex_prefetch_worker, args=(ticker_q,),
+                                       name="moex", daemon=True)
+        moex_thread.start()
+
+    _reset_work_slots(config.MAX_AGENTS)
+    # В пуле втрое больше нитей, чем активных слотов: LM-вејтеры не должны
+    # съедать возможность работать у других. MAX_AGENTS=2 → 6 нитей, 2 активных.
+    n_active = max(1, config.MAX_AGENTS)
+    n_pool = max(1, min(3 * n_active, len(todo))) if todo else 1
+
+    agent_threads = [threading.Thread(target=_agent_worker,
+                                      args=(agent_q, ticker_q, moex_enabled, state),
+                                      name=f"agent{i}", daemon=True)
+                     for i in range(n_pool)]
+    for t in agent_threads:
+        t.start()
+
+    attach_thread = threading.Thread(target=_attach_worker,
+                                     args=(attach_q, agent_q, n_pool),
+                                     name="attach", daemon=True)
+    attach_thread.start()
+
+    # трек 1 — в этой нити: выдаём текстовые задачи и задачи разбора вложений
+    with metrics.span("produce"):
+        for msg in todo:
+            if msg["text"].strip():
+                agent_q.put({"kind": "text", "msg": msg})
+            for att in msg.get("attachments", []):
+                attach_q.put((msg, att))
+        attach_q.put(_STOP)                 # трек 1 закончил выдачу вложений
+
+        attach_thread.join()                # attach_worker эмитирует _STOP в agent_q
+        for t in agent_threads:
+            t.join()                        # агенты отрабатывают все задачи до _STOP
+        if moex_thread:
+            ticker_q.put(_STOP)             # после барьера агентов тикеров больше не будет
+            moex_thread.join()
+
+    metrics.inc("messages_done", state.done)
+    print(f"ПРОИЗВОДСТВО готово: сообщений={state.done} ошибок={state.fail}", flush=True)
+
+
 # ---------------------------------------------------------------- STAGE 2: таргеты
-def run_targets_stage():
+def run_targets_stage(sell_out=None):
     print("\n=== STAGE 2: обработка тикеров из working.json ===", flush=True)
+    if sell_out is None:
+        sell_out = []
     with metrics.span("stage2"):
         data = working.load()
         # lock_timeout тоже повторяем: запись в TARGETS не состоялась, притворяться,
@@ -192,18 +464,19 @@ def run_targets_stage():
                    if s.get("status") in ("pending", "lock_timeout")]
         if not pending:
             print("Нет незакрытых сигналов.", flush=True)
-            return
+            return sell_out
         prev_ticker = None
         for idx, s in enumerate(pending, 1):
             try:
-                prev_ticker = _process_signal(idx, len(pending), s, prev_ticker)
+                prev_ticker = _process_signal(idx, len(pending), s, prev_ticker, sell_out)
             except Exception as e:
                 metrics.inc("stage2_signal_errors")
                 print(f"  [{idx}/{len(pending)}] ✗ {s.get('sid')}: {type(e).__name__}: {e}",
                       flush=True)
+    return sell_out
 
 
-def _process_signal(idx, total, s, prev_ticker):
+def _process_signal(idx, total, s, prev_ticker, sell_out=None):
     """Один сигнал: резолв -> цена -> уровни в TARGETS. Возвращает предыдущий тикер
     (нужен, чтобы выдерживать паузу между запросами цен)."""
     sid = s.get("sid")
@@ -298,6 +571,9 @@ def _process_signal(idx, total, s, prev_ticker):
         metrics.inc("stop_levels_breached", len(rules["breached"]))
         print(f"      🚨 цена {price} ниже красного {rules['breached']} — по вашему правилу "
               f"это «СРОЧНО ПРОДАТЬ», линию не трогаем", flush=True)
+        if sell_out is not None:
+            sell_out.append({"ticker": ticker, "name": name, "price": price,
+                             "breached": list(rules["breached"]), "sid": sid})
     _plate(name, ticker, target, stop, price, s.get("date"), in_portfolio(ticker), added,
            flag, "; ".join(how))
     working.mark_signal_processed(sid, "done",
@@ -322,8 +598,95 @@ def run_bonds_stage():
                 metrics.inc("bonds_missing_isin")
             print(f"  - {b.get('name','?')}  ISIN: {isin}  [{b.get('date','')}]  {b.get('coupon_note','')}")
         try:
-            subprocess.run([sys.executable, "bond_coupons.py", "--week"],
+            subprocess.run([sys.executable, "-m", "lib.bond_coupons", "--week"],
                            cwd=config.ROOT, timeout=600)
         except Exception as e:
             metrics.inc("bond_coupons_failures")
             print(f"bond_coupons.py не отработал: {e}", flush=True)
+
+
+# ---------------------------------------------------------------- ФИНАЛ (после барьера)
+def run_final_phase():
+    """Последовательно, после завершения производства, четыре вывода:
+    1) таргеты QUIK (из прогретого кэша цен), 2) HTML купонов, 3) интересные бонды,
+    4) список акций к продаже (пробитые красные стопы из шага 1)."""
+    print("\n=== ФИНАЛ: таргеты / купоны / бонды / продажа ===", flush=True)
+    with metrics.span("final"):
+        sell = run_targets_stage()          # 1) + сбор пробитых стопов
+        _render_coupon_html()               # 2) HTML купонов
+        _interesting_bonds_report()         # 3) интересные бонды
+        _sell_report(sell)                   # 4) список к продаже
+
+
+def _render_coupon_html(months=12):
+    """HTML-график купонов функциями lib.coupon_chart (без подпрогона и без браузера)."""
+    try:
+        from lib import coupon_chart
+    except Exception as e:
+        metrics.inc("coupon_html_failures")
+        print(f"  [HTML] coupon_chart недоступен: {e}", flush=True)
+        return
+    try:
+        events, _skipped = coupon_chart.collect_payments(months)
+        out = coupon_chart.write_html(events, months)
+        print(f"  [HTML] купонный график: {out} ({len(events)} событий)", flush=True)
+    except Exception as e:
+        metrics.inc("coupon_html_failures")
+        print(f"  [HTML] не собран: {type(e).__name__}: {e}", flush=True)
+
+
+def _interesting_bonds_report():
+    """Интересные бонды: working.json bonds, обогащённые данными MOEX через bond_coupons."""
+    data = working.load()
+    bonds = data.get("bonds", [])
+    print(f"\n=== Интересные бонды (упомянуты в сигналах: {len(bonds)}) ===", flush=True)
+    if not bonds:
+        print("Упоминаний облигаций нет.", flush=True)
+        return
+    bond_map, cache = {}, {}
+    try:
+        from lib import bond_coupons as bc
+        bond_map = bc.load_bond_map()
+        cache = bc.load_coupon_cache()
+    except Exception as e:
+        print(f"  справочник MOEX недоступен ({e}) — показываю как есть", flush=True)
+    today = date.today()
+    for b in bonds:
+        name = b.get("name", "?")
+        isin = b.get("isin") or ""
+        secid = None
+        nearest = ""
+        if bond_map:
+            secid = bc.find_secid(name, bond_map) if name else None
+            if not secid and isin:
+                for sid, info in bond_map.items():
+                    if info.get("isin") == isin:
+                        secid = sid
+                        break
+        if secid:
+            info = bc.fetch_bond_coupon(secid, cache)
+            if info:
+                dates, _mat, _fv = bc.compute_coupon_dates(info, today)
+                upcoming = [d for d, v in dates if d >= today]
+                if upcoming:
+                    nearest = str(min(upcoming))
+                if not isin:
+                    isin = info.get("ISIN", "") or ""
+        metrics.inc("bonds_reported")
+        print(f"  - {name}  ISIN: {isin or '(нет ISIN)'}  SECID: {secid or '—'}"
+              f"  Ближайшая выплата: {nearest or '—'}  [{b.get('date','')}]")
+    bc.save_coupon_cache(cache) if bond_map else None
+
+
+def _sell_report(sell):
+    """Список акций к продаже — из пробитых красных уровней TARGETS (breached)."""
+    uniq = {}
+    for r in sell:
+        uniq.setdefault(r["ticker"], r)
+    print(f"\n=== Акции к продаже (пробиты красные стопы: {len(uniq)}) ===", flush=True)
+    if not uniq:
+        print("Пробитых стопов нет — продавать по правилу нечего.", flush=True)
+        return
+    for r in uniq.values():
+        print(f"  🚨 {r['name']} ({r['ticker']}): цена {r['price']} ниже стопа {r['breached']}")
+    print(f"Итого к продаже: {len(uniq)} инструментов (источник — пробитые TARGETS).", flush=True)

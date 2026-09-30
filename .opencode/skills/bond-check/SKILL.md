@@ -39,10 +39,10 @@ description: "Обработка облигаций: извлечение ISIN, 
 
 3. **Купонные выплаты:**
    ```
-   python bond_coupons.py --week          # купоны на этой неделе
-   python bond_coupons.py --month         # купоны в этом месяце
-   python bond_coupons.py --next-month    # купоны в следующем месяце
-   python bond_coupons.py --bond "НАЗВАНИЕ"
-   python bond_coupons.py --from YYYY-MM-DD --to YYYY-MM-DD
+   python -m lib.bond_coupons --week          # купоны на этой неделе
+   python -m lib.bond_coupons --month         # купоны в этом месяце
+   python -m lib.bond_coupons --next-month    # купоны в следующем месяце
+   python -m lib.bond_coupons --bond "НАЗВАНИЕ"
+   python -m lib.bond_coupons --from YYYY-MM-DD --to YYYY-MM-DD
    ```
    Читает `bonds.txt`, маппит на MOEX SECID, получает COUPONVALUE + NEXTCOUPON + COUPONPERIOD. Учитывает позицию. Сортирует по дате. Кэш в `temp/` TTL 1 день.

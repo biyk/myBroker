@@ -16,9 +16,9 @@ import subprocess
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from instruments import INSTRUMENT_MAP, find_ticker
-from lib import fslock, targets
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from .instruments import INSTRUMENT_MAP, find_ticker
+from . import fslock, targets
 
 
 def fetch_price(ticker):
@@ -26,7 +26,7 @@ def fetch_price(ticker):
     парсинга stdout по подстроке (§4.2). Таймаут ловится явно."""
     try:
         result = subprocess.run(
-            [sys.executable, "get_moex_data.py", "--json", ticker],
+            [sys.executable, "-m", "lib.get_moex_data", "--json", ticker],
             capture_output=True, text=True, encoding="utf-8", timeout=120
         )
     except subprocess.TimeoutExpired:
@@ -41,7 +41,7 @@ def fetch_price(ticker):
 
 def run():
     if len(sys.argv) < 2:
-        print("Usage: python check_signal.py <НАЗВАНИЕ_ИЛИ_ТИКЕР>")
+        print("Usage: python -m lib.check_signal <НАЗВАНИЕ_ИЛИ_ТИКЕР>")
         sys.exit(1)
 
     query = sys.argv[1]

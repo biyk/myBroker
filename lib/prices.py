@@ -17,14 +17,14 @@ CACHE_NAME_RE = re.compile(r"^(?P<ticker>[^_]+)_(?P<day>\d{8})\.json$")
 def fetch_price(ticker):
     """Кэш или живая цена. §4.2: структурный JSON вместо парсинга stdout
     по подстроке; `TimeoutExpired` перехвачен явно."""
-    from moex.price_cache import get_cached_price
+    from lib.moex.price_cache import get_cached_price
     cached = get_cached_price(ticker)
     if cached is not None:
         metrics.inc("prices_cache_hits")
         return float(cached)
     metrics.inc("prices_fetched")
     try:
-        r = subprocess.run([sys.executable, "get_moex_data.py", "--json", ticker],
+        r = subprocess.run([sys.executable, "-m", "lib.get_moex_data", "--json", ticker],
                            capture_output=True, text=True, encoding="utf-8",
                            cwd=config.ROOT, timeout=180)
     except subprocess.TimeoutExpired:

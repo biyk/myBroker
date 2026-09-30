@@ -1,12 +1,15 @@
 """Низкий уровень работы с LLM-бэкендами.
 
 Два сервера, у каждого своя роль:
-  * LM Studio  (`llm_chat`)  — только зрение: картинки и страницы PDF без текстового слоя;
+  * LM Studio  (`llm_chat`)  — зрение (картинки и PDF без текстового слоя)
+                             И фолбэк текста, если OmniRouter лёг;
   * OmniRouter (`omni_chat`) — текст: агент-извлекатель и судья (быстрее и не греет GPU);
-  * `text_chat` — диспетчер: отдаёт текст на OmniRouter, а если он недоступен —
-    молча падает на LM Studio, чтобы прогон не вставал.
-Агенту размышление выключают (петли без JSON), судье — оставляют всегда.
-Фолбэки моделей, ретраи с паузами (сервер может быть «холодным»), парсинг JSON."""
+  * `text_chat` — диспетчер: отдаёт текст на OmniRouter (OMNI_MODEL, attempts ударов),
+    а если роутер лёг — молча падает на LM Studio, чтобы прогон не вставал.
+🔴 ОДНА МОДЕЛЬ на каждом бэкенде. Ни LM-фолбэка по MODEL_FALLBACK, ни Omni-
+цепочки с OMNI_MODEL_ALT: LM при свопе моделей грузит другой .gguf с диска
+(винт кряхтит), а `auto/best-reasoning` хуже на тексте и ест таймауты.
+Ретраи идут в ту же модель с паузами (сервер может быть «холодным»)."""
 import json
 import re
 import threading
@@ -18,7 +21,24 @@ from . import config, metrics
 
 # LM Studio и параллельные запросы к нему = риск краша сервера на большом вижен-
 # payload. В 2-потоковом прогоне зрение обязано идти строго по очереди.
+# 🔴 ОЧЕРЕДЬ НА ЛЮБОЙ ЗАПРОС К LM: через этот же лок идут и вижен, и текстовый
+# фолбэк (llm_chat вызывается из text_chat при падении OmniRouter). Одна нить
+# внутри LM в любой момент времени — свопов моделей и HTTP 500 от конкуренции нет.
 _lm_lock = threading.Lock()
+
+# Хуки вокруг блокирующего ожидания _lm_lock: воркер-нить освобождает слот
+# активного агента пока ждёт LM и забирает обратно после. Ставит stages.
+_before_lm_wait = None
+_after_lm_wait = None
+
+
+def set_lm_wait_hooks(before, after):
+    """before() вызывается перед блокирующим _lm_lock.acquire(), after() — после
+    освобождения лока. Нужны, чтобы waiting на LM не съедал слот MAX_AGENTS.
+    При try-lock успехе (LM свободен) хуки НЕ дёргаются — fast-path без churn."""
+    global _before_lm_wait, _after_lm_wait
+    _before_lm_wait = before
+    _after_lm_wait = after
 
 
 def _choice_message(data):
@@ -26,18 +46,38 @@ def _choice_message(data):
     return msg.get("content") or msg.get("reasoning_content") or ""
 
 
-def llm_chat(content, max_tokens=2000, temperature=0.1):
-    """POST /v1/chat/completions на LM Studio с фолбэком на запасную модель.
+def llm_chat(content, max_tokens=2000, temperature=0.1, model=None):
+    """POST /v1/chat/completions на LM Studio. По умолчанию ОДНА модель
+    (MODEL_PRIMARY — вижен). `model` — явный id для текстовой ноги гонки
+    (RACE_MODEL_LM, напр. non-CoT phi-3): зрение не трогает, сериализация та же.
     content — str или list (мультимодально: текст + image_url).
-    Вызовы сериализуются локом: параллельного зрения не бывает."""
-    with _lm_lock:
-        return _llm_chat_locked(content, max_tokens=max_tokens, temperature=temperature)
+    Вызовы сериализуются глобальным локом: параллельного удара по LM нет.
+    Если лок занят — освобождаем слот активного агента (хук `before`), ждём,
+    забираем слот обратно (хук `after`). Иначе MAX_AGENTS съелся бы ожиданием."""
+    # Fast path: лок свободен — работаем не отпуская слот активного агента.
+    if _lm_lock.acquire(blocking=False):
+        try:
+            return _llm_chat_locked(content, max_tokens=max_tokens, temperature=temperature, model=model)
+        finally:
+            _lm_lock.release()
+    # Slow path: LM занята — отдаём рабочий слот, встаём в очередь.
+    if _before_lm_wait is not None:
+        _before_lm_wait()
+    try:
+        with _lm_lock:
+            return _llm_chat_locked(content, max_tokens=max_tokens, temperature=temperature, model=model)
+    finally:
+        if _after_lm_wait is not None:
+            _after_lm_wait()
 
 
-def _llm_chat_locked(content, max_tokens, temperature):
+def _llm_chat_locked(content, max_tokens, temperature, model=None):
     last_err = None
     metrics.inc("lm_calls_attempted")
-    for model in (config.MODEL_PRIMARY, config.MODEL_FALLBACK, config.MODEL_PRIMARY):
+    # Одна модель, N попыток с паузой 5с (LM Studio перегружает модель после
+    # большого vision-payload — ранний ретрай приходит в тот же 500).
+    for _ in range(max(1, config.LM_ATTEMPTS)):
+        model = model or config.MODEL_PRIMARY
         payload = {
             "model": model,
             "messages": [{"role": "user", "content": content}],
@@ -53,15 +93,13 @@ def _llm_chat_locked(content, max_tokens, temperature):
             out = _choice_message(r.json())
             if out.strip():
                 metrics.inc("lm_calls_ok")
-                if model != config.MODEL_PRIMARY:
-                    metrics.inc("lm_fallback_used")
                 return out
             last_err = "empty response"
         except Exception as e:
             last_err = f"{type(e).__name__}: {e}"
         metrics.inc("lm_errors")
         # после большого вижен-payload LM Studio часто перезагружает модель: секунды,
-        # а не доли — без паузы все 3 попытки приходят в один и тот же 500
+        # а не доли — без паузы все попытки приходят в один и тот же 500
         time.sleep(5)
     raise RuntimeError(f"LM Studio недоступен: {last_err}")
 
@@ -69,12 +107,13 @@ def _llm_chat_locked(content, max_tokens, temperature):
 def omni_chat(content, model=None, max_tokens=2000, temperature=0.1, attempts=None,
               disable_thinking=None):
     """POST /chat/completions на OmniRouter. content — str (текстовые задачи).
-    Цепочка моделей: рабочая -> запасная -> рабочая. Пауза между попытками растёт:
-    холодный роутер может думать минуту-две, это нормально."""
+    🔴 ОДНА МОДЕЛЬ (OMNI_MODEL), попыток `attempts`, пауза между ними растёт:
+    холодный роутер может думать минуту-две. После исчерпания попыток — raise,
+    а `text_chat` перехватит и упадёт на LM Studio. OMNI_MODEL_ALT (
+    `auto/best-reasoning`) убрана из цепочки: хуже на тексте, ест таймауты."""
     if not config.OMNI_KEY:
         raise RuntimeError("OMNI_KEY не задан (см. .env)")
     primary = model or config.OMNI_MODEL
-    chain = [primary, config.OMNI_MODEL_ALT, primary]
     total = attempts or max(3, config.MAX_LM_ATTEMPTS)
     if disable_thinking is None:
         disable_thinking = config.OMNI_DISABLE_THINKING
@@ -83,7 +122,7 @@ def omni_chat(content, model=None, max_tokens=2000, temperature=0.1, attempts=No
     last_err = None
     metrics.inc("omni_calls_attempted")
     for i in range(total):
-        use_model = chain[i % len(chain)]
+        use_model = primary
         payload = {
             "model": use_model,
             "messages": [{"role": "user", "content": content}],
@@ -110,8 +149,6 @@ def omni_chat(content, model=None, max_tokens=2000, temperature=0.1, attempts=No
                 usage = data.get("usage") or {}
                 metrics.inc("omni_prompt_tokens", usage.get("prompt_tokens") or 0)
                 metrics.inc("omni_completion_tokens", usage.get("completion_tokens") or 0)
-                if use_model != primary:
-                    metrics.inc("omni_fallback_used")
                 return out
             last_err = "empty response"
         except Exception as e:
