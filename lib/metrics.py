@@ -1,5 +1,8 @@
-"""Метрики пайплайна (прототип). Счётчики + засечки времени.
-Сохраняется в temp/metrics.json: последняя сводка + история прогонов (до 20).
+"""Метрики пайплайна (прототип). Счётчики + засечки времени + контекст прогона.
+Сохраняется в temp/metrics.json: последняя сводка + история прогонов
+(до config.METRICS_HISTORY).
+Контекст (`set_context`) — чем именно гоняли: модели, бэкенд, Laya вкл/выкл, хеши
+промптов. Без него история прогонов бесполезна: «до/после правки» неразличимы.
 Отладка/углубление метрик — позже, по просьбе пользователя.
 Потоки: счётчики под локом, стек засечек — локальный для каждого потока,
 иначе в 2-потоковом прогоне замеры перепутались бы между сообщениями."""
@@ -15,8 +18,22 @@ from . import config
 _lock = threading.Lock()
 _counters = {}
 _timings = {}
+_context = {}
 _local = threading.local()
 _started = time.time()
+
+
+def set_context(**kw):
+    """Запомнить, ЧЕМ гоняли (модели/бэкенд/промпты). Вызывается один раз из pipeline.
+    Попадает и в текущий снимок, и в историю — прогоны становятся сравнимыми."""
+    with _lock:
+        _context.update(kw)
+    return dict(_context)
+
+
+def get_context():
+    with _lock:
+        return dict(_context)
 
 
 def inc(name, n=1):
@@ -48,6 +65,7 @@ def snapshot():
     return {
         "run_started": datetime.fromtimestamp(_started).isoformat(timespec="seconds"),
         "duration_sec": round(time.time() - _started, 1),
+        "context": dict(_context),
         "counters": dict(_counters),
         "timings_sec": {k: round(v, 1) for k, v in _timings.items()},
     }
@@ -64,8 +82,9 @@ def save():
             history = []
     history.append(snap)
     os.makedirs(config.TEMP_DIR, exist_ok=True)
+    keep = max(1, int(getattr(config, "METRICS_HISTORY", 20)))
     with open(config.METRICS_FILE, "w", encoding="utf-8") as f:
-        json.dump({"last": snap, "runs": history[-20:]}, f, ensure_ascii=False, indent=2)
+        json.dump({"last": snap, "runs": history[-keep:]}, f, ensure_ascii=False, indent=2)
     return snap
 
 
@@ -83,6 +102,10 @@ def judge_risk(counters=None):
 def print_summary():
     snap = save()
     print("\n--- Метрики (прототип) ---")
+    ctx = snap.get("context") or {}
+    if ctx:
+        # чем гоняли — без этой строки два прогона в истории не различить
+        print("  контекст: " + ", ".join(f"{k}={v}" for k, v in sorted(ctx.items()) if v not in (None, "")))
     for k, v in sorted(snap["counters"].items()):
         print(f"  {k}: {v}")
     # §3.1: индикатор риска судьи — не сырой счётчик, а вывод по нему.

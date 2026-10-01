@@ -98,6 +98,33 @@
   к HTTP 500. Скрипт сам смотрит другой `pipeline.py`/`prewarm_attachments.py` процесс и отказывается.
 - `--only-pdf` — мгновенно и без LM (текстовый слой); `--only-photos` — всё зрение сразу.
 
+## 🔴 ЖУРНАЛ ПРОГОНА — ЕДИНСТВЕННЫЙ СПОСОБ СМОТРЕТЬ В ПРОШЛОЕ 🔴
+Консоль не живёт: без журнала прогон не воспроизвести. Каждый запуск `pipeline.py` поднимает
+журнал ДО первого сетевого вызова и пишет в `logs/` (gitignore, локально, ротация `LOG_KEEP_RUNS=60`):
+
+| Файл | Содержимое |
+|------|-----------|
+| `logs/run_<ts>.log` | весь stdout/stderr дословно (tee), включая трейсбеки нитей |
+| `logs/run_<ts>.jsonl` | структурированные события, по одному на строку |
+| `logs/run_<ts>.run` | состав запуска: argv + модели + хеши промптов (`sha1[:8]`) |
+| `logs/LATEST` | stem последнего прогона (replay работает без аргументов) |
+
+Ключевые события (`kind`): `message_start` (ПОЛНЫЙ текст, чем кормили модель), `message_skipped`,
+`laya_extract` (исход: `ok`/`ok_repair_single`/`ok_ticker_canonized`/`noise_gate`/`deferred`/
+`deferred_race_multi`/`fallback_json`/`bonds_only`/`empty`/`no_laya` + решение классификатора целиком),
+`raw` (СЫРОЙ ответ любой ноги гонки/агента/судьи/облигаций — без обрезки, `stage` = race/agent_json/judge/bonds),
+`race_parse`/`race_winner`/`race_timeout`/`race_no_answer`, `agent_json`, `judge` (source=cache|live,
+corrections, diffs) / `judge_diff` / `judge_skipped` / `judge_failed`, `commit` (ветка, verified, что уехало),
+`attach_parsed`, `moex_prefetch_error`, `target_written`/`target_skipped` (unresolved/unverified/
+price_unavailable/no_levels)/`target_write_failed`, `bond_reported`, `sell_signal`, `error` (с трейсбеком).
+
+- 🔴 НИЧЕГО НЕ ОБРЕЗАТЬ: `runlog.raw()` и `event()` пишут полные тексты (см. правило в начале файла)
+- Флаги: `--no-log` (не поднимать журнал), env `LOG_ENABLED/LOG_RAW/LOG_VERBOSE/LOG_KEEP_RUNS/LOG_LIVE_PRINT/LOG_DIR`
+- 🔴 ПРАВИЛО РАЗБОРА: после ЛЮБОГО прогона — `python -m lib.replay blame`; перед тем как чинить
+  промпт/модель/роутинг — посмотреть, какие исходы реально доминируют (histogram в blame)
+- Метрики (`temp/metrics.json`) хранят историю `METRICS_HISTORY=200` прогонов и контекст каждого
+  (модели, бэкенды, хеши промптов) — сравнение «до/после» строится именно на них
+
 ## Основные скилы (`.opencode/skills/`)
 | Скил | Триггеры | Что делает |
 |------|---------|-----------|
@@ -114,6 +141,16 @@ python pipeline.py --agents 2                                            # од�
 python pipeline.py --model auto/tools                                    # модель OmniRouter для агента и судьи
 python pipeline.py --backend lm                                          # текст без OmniRouter, всё на LM Studio
 python pipeline.py --limit 3 --produce-only                              # отладка: только производство, 3 сообщения
+python pipeline.py --dry-run --force --ids 1091308                       # ПРОГОН РАДИ ЛОГОВ: модели живые,
+    # working.json/TARGETS/кэш вложений НЕ меняются; --force игнорирует processed_msg_ids
+python -m lib.replay blame                                               # что сломано: исходы Laya-ветки, гонка по ногам,
+    # правки судьи с msg_id, падения с трейсбеками, причины отказа писать уровень в TARGETS
+python -m lib.replay decisions [--runs 3] [--outcome noise_gate]          # исходы по сообщениям
+python -m lib.replay show 1091308                                        # вся цепочка одного msg_id: текст → решение →
+    # СЫРЫЕ ответы обеих ног → вердикт судьи → коммит (ищет по всем сохранённым прогонам)
+python -m lib.replay runs                                                 # сводка прогонов из метрик + состав запуска
+python -m lib.replay tail                                                 # последние события последнего прогона
+python tests/test_runlog.py                                               # офлайн-регресс журнала: tee, события, контекст, ротация
 python pipeline.py --no-fetch                                            # производство без сети (отключить MOEX-трек)
 python pipeline.py --source telegram                                     # форсировать Telegram
 python pipeline.py --final-only                                          # только финал из накопленного working.json
@@ -292,19 +329,22 @@ python temp/doc_numbers.py temp/doc_numbers.txt                    # перес�
 | Файл | Назначение |
 |------|-----------|
 | `pipeline.py` | Единая точка входа автономной обработки (тонкий entry, логика в `lib/`) |
-| `lib/` | Модули: config, llm, agent (извлекатель+судья), attachments, sources, working, targets, prices, tickers (резолв названия→тикер), stages, metrics, fslock, instruments (справочник тикеров), bond_coupons, coupon_chart, chat_export, `moex/` (примитивы MOEX: `.env`, 5 источников цены, кэш цен). CLI-модули (`get_moex_data`, `check_signal`, `get_messages`, `bond_coupons`, `coupon_chart`) запускаются как `python -m lib.<имя>` |
+| `lib/` | Модули: config, llm, agent (извлекатель+судья), attachments, sources, working, targets, prices, tickers (резолв названия→тикер), stages, metrics, runlog (журнал прогона), replay (разбор логов), fslock, instruments (справочник тикеров), bond_coupons, coupon_chart, chat_export, `moex/` (примитивы MOEX: `.env`, 5 источников цены, кэш цен). CLI-модули (`get_moex_data`, `check_signal`, `get_messages`, `bond_coupons`, `coupon_chart`, `replay`) запускаются как `python -m lib.<имя>` |
 | `lib/fslock.py` | Файловый лок `FileLock` (замок = файл с PID) + `LockTimeout`. Общий для `working.json.lock` и `targets.lock`: снос мёртвого замка по `tasklist`, перехват заброшенного, атомарная запись temp+`os.replace`. Публичный API `working.Locked` — тонкая обёртка этого класса |
 | `working.json` | Рабочее состояние: signals (pending/done/unresolved/unverified) + bonds + processed_msg_ids (gitignored). `load()` дописывает отсутствующие ключи (`meta`, списки) — файл правят руками |
 | `lib/instruments.py` | INSTRUMENT_MAP (81 тикер, число проверять скриптом `python temp/count_map.py`, а не на глаз), in_portfolio() |
 | `broker.txt` | Портфель (tab: №, name, type, %) |
 | `bonds.txt` | Портфель облигаций (таб: №, name, %, type, position) |
-| `.env` | BOT_TOKEN, TG_API_ID/HASH, PROXY, MARK_READ, LM_URL/LM_MODEL, OMNI_URL/OMNI_KEY/OMNI_MODEL/OMNI_JUDGE_MODEL, JUDGE_DISABLE_THINKING, TEXT_BACKEND, JUDGE_MAX_TOKENS, MAX_AGENTS (gitignored). `OMNI_MODEL_ALT` больше не читается |
+| `.env` | BOT_TOKEN, TG_API_ID/HASH, PROXY, MARK_READ, LM_URL/LM_MODEL, OMNI_URL/OMNI_KEY/OMNI_MODEL/OMNI_JUDGE_MODEL, JUDGE_DISABLE_THINKING, TEXT_BACKEND, JUDGE_MAX_TOKENS, MAX_AGENTS, LAYA_ENABLED, LOG_ENABLED/LOG_RAW/LOG_VERBOSE/LOG_KEEP_RUNS/LOG_LIVE_PRINT/LOG_DIR, METRICS_HISTORY (gitignored). `OMNI_MODEL_ALT` больше не читается |
 | `price_cache/` | Кэш цен, TTL 1 день; pipeline сам удаляет файлы не-сегодняшние (`--keep-cache` отключает) |
 | `temp/` | Временные файлы (кэш MOEX, bond_map, agent_raw — кэш ответов агента, metrics.json) |
 | `attachments/` | Кэш разбора фото/PDF: `<имя файла>.json` с полями `kind` (`text-layer`/`vision`) и `description` |
 | `export/` | Экспорт чата Telegram: `result.json` + папки `photos/`, `files/`, `images/`. Содержимое в `.gitignore`, формат описан в `export/README.md` |
 | `TARGETS/` | TARGET_<TICKER>.lua с целевыми уровнями; кап линий задаёт `local MAX_LINES` самого файла, строки автомата помечены `-- auto sid=` (см. блок про вытеснение); `history.log` — журнал всех снятых уровней с исходной строкой (append-only, gitignored) |
 | `problems.md` | Актуальный список известных проблем и дыр (с числами: что измерено, а не «кажется»). Появилась 2026-09-28; править по мере починки, а не заводить новые заметки в других файлах |
+| `logs/` | 🔴 Журналы прогонов: `run_<ts>.log` (tee), `run_<ts>.jsonl` (события), `run_<ts>.run` (состав запуска), `LATEST` (gitignored, ротация 60 прогонов) |
+| `lib/runlog.py` | Механика журнала: tee stdout/stderr, JSONL-события, нитевой контекст (`set_ctx`/`get_ctx`) — события сами знают, к какому msg_id относятся, полные сырые ответы, `atexit`-финиш, ротация |
+| `lib/replay.py` | Разбор ретроспективы: `runs`/`blame`/`decisions`/`show <msg_id>`/`tail`. `--dry-run`-прогоны не портят боевые данные, но логируются полностью |
 
 ## Автономный пайплайн (новая концепция, прототип)
 Один запуск `python pipeline.py` заменяет ручную работу агента:
@@ -316,7 +356,7 @@ python temp/doc_numbers.py temp/doc_numbers.txt                    # перес�
    затем **судья** (там же, по умолчанию `auto/tools` без размышления) перепроверяет по ОРИГИНАЛУ — и его ответ финальный:
    в `working.json` уходит `corrected` судьи, а не черновик агента (даже при `verified=true`).
    Результат — в `working.json` с локаутем (`working.json.lock`). Фолбэк: до 5 попыток.
-   `MAX_AGENTS=2` одновременно РАБОТАЮЩИХ агентов; нитей в пуле `3 × MAX_AGENTS`, LM-вејтеры
+   `MAX_AGENTS=2` одновременно РАБОТАЮЩИХ агентов; нитей в пуле `3 × MAX_AGENTS`, LM-вейтеры
    отдают рабочий слот перед `_lm_lock` и не считаются активными (см. блок про MAX_AGENTS).
    Commit в `working.json` — под `working.Locked`, который теперь обёртка над `lib/fslock.py`:
    дописывает отсутствующие ключи и ждёт замок, а не пишет поверх другого процесса.

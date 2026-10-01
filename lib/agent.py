@@ -10,14 +10,18 @@
 Фолбэк-режим: каждый этап до MAX_LM_ATTEMPTS попыток; при полном провале судьи
 запись всё равно коммитится, но с verified=false (не блокируем пайплайн).
 Кэш temp/agent_raw/<msg_id>_<hash>.json позволяет при рестарте не гонять
-агент заново, если он уже дал валидный JSON (хеш текста — защита от протухания)."""
+агент заново, если он уже дал валидный JSON (хеш текста — защита от протухания).
+
+Каждый живой ответ модели ложится в журнал прогона (lib/runlog): сырой текст без
+обрезки, чем он распарсился, чем закончилась гонка и что перетёр судья. Кэш — для
+скорости, журнал — для разбора «что работает, а что нет» (python -m lib.replay)."""
 import hashlib
 import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import config, laya, llm, metrics
+from . import config, laya, llm, metrics, runlog
 
 EXTRACT_PROMPT = """Ты — агент-аналитик торговых сигналов Московской биржи (MOEX).
 Ниже текст сообщения и (возможно) распознанный текст вложения (фото/PDF).
@@ -117,7 +121,8 @@ def _raw_cache_path(msg_id, message_text, attachment_text):
 
 
 def extract_signals(msg_id, message_text, attachment_text=""):
-    """Агент-извлекатель с кэшем. Возвращает {'signals': [...], 'bonds': [...]}."""
+    """Агент-извлекатель с кэшем. Возвращает {'signals': [...], 'bonds': [...]}.
+    Ветка старого JSON-агента: живёт она или кэш — видно в журнале (event agent_json)."""
     cache = _raw_cache_path(msg_id, message_text, attachment_text)
     if os.path.exists(cache):
         try:
@@ -125,6 +130,10 @@ def extract_signals(msg_id, message_text, attachment_text=""):
                 data = json.load(f)
             if isinstance(data.get("signals"), list) and isinstance(data.get("bonds"), list):
                 metrics.inc("agent_raw_cache_hits")
+                runlog.event("agent_json", source="cache", backend=_backend_sig(),
+                             cache=os.path.basename(cache),
+                             n_signals=len(data["signals"]), n_bonds=len(data["bonds"]),
+                             extraction=data)
                 return data
         except Exception:
             pass
@@ -135,17 +144,29 @@ def extract_signals(msg_id, message_text, attachment_text=""):
         f"{EXTRACT_PROMPT}"
     )
     last_err = None
+    raw = None
     with metrics.span("agent_extract"):
-        for _ in range(config.MAX_LM_ATTEMPTS):
+        for attempt in range(config.MAX_LM_ATTEMPTS):
             try:
                 raw = llm.text_chat(content, max_tokens=2000)
                 data = llm.extract_json(raw)
                 if not isinstance(data.get("signals"), list) or not isinstance(data.get("bonds"), list):
                     raise ValueError("схема JSON неполная")
                 _write_json(cache, data)      # кэш — не причина терять хороший ответ
+                runlog.raw(_backend_sig(), msg_id, raw, parsed_ok=True, stage="agent_json",
+                           attempt=attempt + 1, model=config.OMNI_MODEL if _is_omni() else config.MODEL_PRIMARY)
+                runlog.event("agent_json", source="live", backend=_backend_sig(),
+                             cache=os.path.basename(cache), attempt=attempt + 1,
+                             n_signals=len(data["signals"]), n_bonds=len(data["bonds"]),
+                             extraction=data)
                 return data
             except Exception as e:
                 last_err = e
+                runlog.raw(_backend_sig(), msg_id, raw, parsed_ok=False,
+                           stage="agent_json", attempt=attempt + 1,
+                           error=f"{type(e).__name__}: {e}")
+    runlog.event("agent_json_failed", backend=_backend_sig(),
+                 attempts=config.MAX_LM_ATTEMPTS, error=str(last_err))
     raise RuntimeError(f"агент не дал валидный JSON за {config.MAX_LM_ATTEMPTS} попыток: {last_err}")
 
 
@@ -193,11 +214,15 @@ def _diff_extraction(agent_out, judge_out):
 def _report_judge(extraction, final):
     """Голос судьи должен быть виден: чем именно он перетёр агента.
     Иначе «финальный ответ судьи» превращается в тихую подмену чисел.
-    Свой список problems печатает stages (там разбор построчно)."""
+    Свой список problems печатает stages (там разбор построчно).
+    Тот же diff ложится в журнал прогоном — ретроспектива правок без консоли."""
     if extraction is final or extraction == final:
-        return
-    for line in _diff_extraction(extraction, final) or ["правок нет: итог судьи совпадает с ответом агента"]:
+        return []
+    lines = _diff_extraction(extraction, final) or ["правок нет: итог судьи совпадает с ответом агента"]
+    for line in lines:
         print(f"    [судья] {line}", flush=True)
+    runlog.event("judge_diff", diffs=lines)
+    return lines
 
 
 def judge_extraction(message_text, attachment_text, extraction):
@@ -216,7 +241,13 @@ def judge_extraction(message_text, attachment_text, extraction):
                 if not verified and not problems:
                     verified = True      # та же норма, что и для свежего ответа судьи
                 metrics.inc("judge_cache_hits")
-                _report_judge(data.get("agent") or extraction, data["extraction"])
+                diffs = _report_judge(data.get("agent") or extraction, data["extraction"])
+                runlog.event("judge", source="cache", verified=verified,
+                             problems=problems, corrections=bool(diffs),
+                             cache=os.path.basename(cache),
+                             n_signals=len(data["extraction"].get("signals") or []),
+                             n_bonds=len(data["extraction"].get("bonds") or []),
+                             final=data["extraction"])
                 return verified, data["extraction"], problems
         except Exception:
             pass
@@ -227,8 +258,9 @@ def judge_extraction(message_text, attachment_text, extraction):
         extraction=json.dumps(extraction, ensure_ascii=False),
     )
     last_err = None
+    raw = None
     with metrics.span("judge"):
-        for _ in range(config.JUDGE_MAX_ATTEMPTS):
+        for attempt in range(config.JUDGE_MAX_ATTEMPTS):
             try:
                 # судья — дешёвый быстрый режим по умолчанию (auto/tools, thinking выключен):
                 # он проверяет формат и числа, а не рассуждает. Флаг и модель — из config,
@@ -237,6 +269,9 @@ def judge_extraction(message_text, attachment_text, extraction):
                                     model=config.OMNI_JUDGE_MODEL or None,
                                     disable_thinking=config.JUDGE_DISABLE_THINKING)
                 data = llm.extract_json(raw)
+                runlog.raw(_judge_sig(), None, raw, parsed_ok=True, stage="judge",
+                           attempt=attempt + 1,
+                           model=config.OMNI_JUDGE_MODEL if _is_omni() else config.MODEL_PRIMARY)
                 # §3.1: знаменатель отношения правок. Считаем только ЖИВОЙ вердикт — ветка
                 # с кэша выходит выше по циклу и не плодит повтор; judge_failures (вердикта
                 # нет) сюда не попадает. числитель judge_corrections_applied — тоже только
@@ -253,6 +288,10 @@ def judge_extraction(message_text, attachment_text, extraction):
                     verified = True
                 if not has_fix:
                     _write_cache(cache, verified, extraction, problems, agent_out=extraction)
+                    runlog.event("judge", source="live", verified=verified, problems=problems,
+                                 corrections=False, attempt=attempt + 1,
+                                 n_signals=len(extraction.get("signals") or []),
+                                 n_bonds=len(extraction.get("bonds") or []), final=extraction)
                     return verified, extraction, problems
                 # финальное слово за судьёй: его corrected идёт в working.json даже
                 # когда он формально написал verified=true (некоторые правят молча)
@@ -264,20 +303,32 @@ def judge_extraction(message_text, attachment_text, extraction):
                     # модели часто пересказывают ответ агента целиком в corrected без
                     # изменений: это не правка, не надо плодить метрику и лишнюю копию
                     _write_cache(cache, verified, extraction, problems, agent_out=extraction)
+                    runlog.event("judge", source="live", verified=verified, problems=problems,
+                                 corrections=False, restated=True, attempt=attempt + 1,
+                                 final=extraction)
                     return verified, extraction, problems
                 metrics.inc("judge_corrections_applied")
                 if verified:
                     metrics.inc("judge_verified_but_corrected")
-                _report_judge(extraction, merged)
+                diffs = _report_judge(extraction, merged)
                 # данные — итог судьи, поэтому проверено: верно; его problems видны рядом
                 _write_cache(cache, True, merged, problems, agent_out=extraction)
+                runlog.event("judge", source="live", verified=True, problems=problems,
+                             corrections=True, attempt=attempt + 1, diffs=diffs,
+                             n_signals=len(merged.get("signals") or []),
+                             n_bonds=len(merged.get("bonds") or []),
+                             agent=extraction, final=merged)
                 return True, merged, problems
             except Exception as e:
                 last_err = e
+                runlog.raw(_judge_sig(), None, raw, parsed_ok=False, stage="judge",
+                           attempt=attempt + 1, error=f"{type(e).__name__}: {e}")
     # судья не смог дать валидный ответ — не блокируем пайплайн, фиксируем как непроверенный
     metrics.inc("judge_failures")
     print(f"    [судья] исчерпал {config.JUDGE_MAX_ATTEMPTS} попыток ({last_err}), "
           f"помечаю verified=false", flush=True)
+    runlog.event("judge_failed", attempts=config.JUDGE_MAX_ATTEMPTS, verified=False,
+                 error=str(last_err), agent=extraction)
     return False, extraction, [f"судья не дал валидный JSON: {last_err}"]
 
 
@@ -627,6 +678,7 @@ def extract_one(message_text, prompt=None):
     if not backends:
         backends = ["lm"]
     metrics.inc("race_runs")
+    runlog.vprint(f"      [{runlog.get_ctx().get('msg_id')}] гонка: нити {backends}")
     ex = ThreadPoolExecutor(max_workers=len(backends), thread_name_prefix="race")
     futs = {ex.submit(_race_call, b, content): b for b in backends}
     winner = None
@@ -636,20 +688,34 @@ def extract_one(message_text, prompt=None):
                 b = futs[fut]
                 try:
                     raw = fut.result()
-                except Exception:
+                except Exception as e:
                     metrics.inc("race_backend_errors")
+                    runlog.raw(b, None, None, parsed_ok=False, stage="race",
+                               error=f"{type(e).__name__}: {e}")
                     continue
                 parsed = parse_race_answer(raw)
+                runlog.raw(b, None, raw, parsed_ok=parsed is not None, stage="race",
+                           model=(config.RACE_MODEL_LM if b == "lm" else config.RACE_MODEL_OMNI))
+                runlog.event("race_parse", backend=b, ok=parsed is not None, parsed=parsed)
                 if parsed is not None:
                     metrics.inc("race_win_" + ("lm36" if b == "lm" else "omni"))
                     winner = (parsed, b)
+                    runlog.event("race_winner", backend=b,
+                                 model=(config.RACE_MODEL_LM if b == "lm" else config.RACE_MODEL_OMNI),
+                                 loser_backends=[x for x in backends if x != b],
+                                 parsed=parsed)
                     break
         except FuturesTimeout:
             metrics.inc("race_timeout")
+            runlog.event("race_timeout", backends=list(backends),
+                         timeout_sec=config.RACE_TIMEOUT,
+                         note="ни одна нога не дала валидного формата в бюджет")
     finally:
         for f in futs:
             f.cancel()
         ex.shutdown(wait=False, cancel_futures=True)
+    if winner is None:
+        runlog.event("race_no_answer", backends=list(backends))
     return winner if winner else (None, None)
 
 
@@ -678,9 +744,13 @@ def extract_bonds(message_text):
     try:
         raw = llm.llm_chat(BONDS_PROMPT.format(message=message_text),
                            max_tokens=config.RACE_MAX_TOKENS, temperature=0.0)
+        runlog.raw("lm", None, raw, parsed_ok=True, stage="bonds",
+                   model=config.MODEL_PRIMARY)
     except Exception as e:
         metrics.inc("bond_extract_errors")
         print(f"    [bonds] быстрый вызов не удался: {type(e).__name__}: {e}", flush=True)
+        runlog.event("bonds_error", error=f"{type(e).__name__}: {e}",
+                     n_isin_regex=len(bonds))
         return bonds
     bond_map = {}
     names_cache_needed = bool(re.search(r"облигаци|офз|купон", up, re.IGNORECASE))
@@ -716,6 +786,7 @@ def extract_bonds(message_text):
             continue
         seen.add(key)
         bonds.append({"name": nm, "isin": isin, "coupon_note": note})
+    runlog.event("bonds_extracted", n_bonds=len(bonds), bonds=bonds)
     return bonds
 
 
@@ -752,25 +823,49 @@ def _signal_from_name(name):
 def laya_extract(message_text):
     """Текстовая ветка: Laya-решение → bond-ветка + гонка-извлечение одной акции.
     -> 'deferred' (несколько бумаг) | None (laya/race не справились, нужен старый
-    JSON-путь) | {'signals':[...], 'bonds':[...]} (успех, можно на судью/коммит)."""
+    JSON-путь) | {'signals':[...], 'bonds':[...]} (успех, можно на судью/коммит).
+
+    Обёртка нужна одной целью: ЗАПИСАТЬ исход на КАЖДОМ выходе, включая ранние
+    (laya недоступна, defer, только облигации, шум-гейт, ремонт сингла, фолбэк).
+    Без этого «что работает, а что нет» пришлось бы восстанавливать по метрикам."""
+    outcome, decision, result = _laya_extract_inner(message_text)
+    rec = {"outcome": outcome, "branch": "laya_race", "decision": decision}
+    if isinstance(result, dict):
+        rec["n_signals"] = len(result.get("signals") or [])
+        rec["n_bonds"] = len(result.get("bonds") or [])
+        rec["backend"] = result.get("backend")
+        rec["signals"] = result.get("signals")
+        rec["bonds"] = result.get("bonds")
+    elif outcome.startswith("deferred"):
+        rec["defer_reason"] = ("decision-слой: несколько разных бумаг" if outcome == "deferred"
+                               else "гонка сказала «несколько», классификатор не подтвердил сингл")
+    elif outcome == "fallback_json":
+        rec["defer_reason"] = "гонка не дала формата, классификатор не назвал бумагу -> старый JSON-агент"
+    runlog.event("laya_extract", **rec)
+    return result
+
+
+def _laya_extract_inner(message_text):
+    """Ядро текстовой ветки. Возвращает (outcome, decision|None, result)."""
     if not laya.available():
         # plan §5: Laya недоступна/таймаут → НЕ гоняем keyword+race, а сразу на старый
         # полный JSON-агент (метрикy laya_unavailable_fallback ставит laya.available()).
-        return None
+        return "no_laya", None, None
     decision = decide(message_text)
     metrics.inc("laya_decide_" + decision["source"])
     if decision["multi"]:
-        return "deferred"
+        return "deferred", decision, "deferred"
     bonds = extract_bonds(message_text) if decision["bonds"] else []
     if not decision["stocks"]:
         # облигации есть или ничего — акций не извлекаем
-        return {"signals": [], "bonds": bonds, "multi": False}
+        return ("bonds_only" if bonds else "empty"), decision, \
+            {"signals": [], "bonds": bonds, "multi": False}
     # Не гоняем генеративную ногу на безымянном тексте. Если decision-слой НЕ распознал
     # ни одного эмитента/тикера (keyword-канал пуст), а «stocks» дала только Laya — на шуме
     # («скучный рынок, никаких идей») слабая модель породит галлюцинацию названия вместо
     # «нет». Без именованной бумаги извлекать нечего → считаем отсутствие сигнала.
     if not decision.get("issuers"):
-        return {"signals": [], "bonds": bonds, "multi": False}
+        return "noise_gate", decision, {"signals": [], "bonds": bonds, "multi": False}
     prompt = select_prompt_variant(message_text, decision)
     extraction, backend = extract_one(message_text, prompt=prompt)
     # Классификатор подтвердил РОВНО ОДНУ бумагу — он и есть арбитр идентичности; болтовня
@@ -778,13 +873,15 @@ def laya_extract(message_text):
     # ответ) НЕ должна ронять валидный одиночный сигнал в defer/None.
     iss = decision.get("issuers") or []
     known = iss[0] if (decision.get("count") == "one" and len(iss) == 1) else None
+    outcome = "ok"
     if extraction is None:
         if known:
             metrics.inc("laya_race_repair_single")
             extraction = {"signals": [_signal_from_name(known)], "bonds": [], "multi": False}
+            outcome = "ok_repair_single"
         else:
             metrics.inc("laya_race_fallback")
-            return None
+            return "fallback_json", decision, None
     elif extraction.get("multi"):
         # Единственный арбитр defer — decision-слой (он выше вернул 'deferred' для
         # keyword-подтверждённого «несколько»). «Multi» от генеративной ноги на
@@ -792,16 +889,19 @@ def laya_extract(message_text):
         if extraction.get("signals"):
             extraction = dict(extraction)
             extraction["multi"] = False
+            outcome = "ok_phantom_multi_dropped"
         elif known:
             metrics.inc("laya_race_repair_single")
             extraction = {"signals": [_signal_from_name(known)], "bonds": [], "multi": False}
+            outcome = "ok_repair_single"
         else:
-            return "deferred"
+            return "deferred_race_multi", decision, "deferred"
     # Канон-тикер подтверждённого эмитента поверх искажённого («МГНТ») или пустого.
     if known and extraction.get("signals"):
         s0 = extraction["signals"][0]
         if (s0.get("ticker") or "").upper() != known:
             s0["ticker"] = known
+            outcome = "ok_ticker_canonized" if outcome == "ok" else outcome
     extraction["bonds"] = bonds
     extraction["backend"] = backend
-    return extraction
+    return outcome, decision, extraction

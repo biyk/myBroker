@@ -109,7 +109,7 @@ LAYA_MIN_CONFIDENCE = float(os.getenv("LAYA_MIN_CONFIDENCE", "0.0"))  # 0 = gati
 
 # --- пайплайн ---
 MAX_AGENTS = int(os.getenv("MAX_AGENTS", "2"))   # одновременно РАБОТАЮЩИХ агентов;
-# нитей в пуле вдвое больше — LM-вејтеры (через _lm_lock) освобождают слот и не
+# нитей в пуле вдвое больше — LM-вейтеры (через _lm_lock) освобождают слот и не
 # считаются активными; зрение и текстовый фолбэк на LM всегда строго по очереди.
 PRICE_PAUSE = 5         # пауза между запросами цен, бан MOEX недопустим
 PRICE_CACHE_KEEP_DAYS = 1   # TTL кэша цен = 1 день, всё старше — мусор
@@ -123,5 +123,25 @@ LOCK_FILE = os.path.join(ROOT, "working.json.lock")
 LOCK_TIMEOUT = 120
 AGENT_RAW_DIR = os.path.join(TEMP_DIR, "agent_raw")
 METRICS_FILE = os.path.join(TEMP_DIR, "metrics.json")
+# история прогонов в metrics.json: 20 затирало слишком быстро, и сравнивать прогоны
+# ДО и ПОСЛЕ правки промпта было не на чём
+METRICS_HISTORY = int(os.getenv("METRICS_HISTORY", "200"))
+
+# --- ЛОГИ ---
+# Каждый прогон пишет ТРИ вещи в logs/ (gitignore, локально):
+#   <stem>.log    — весь stdout/stderr дословно (tee), включая трейсбеки;
+#   <stem>.jsonl  — структурированные события: решение Laya, СЫРЫЕ ответы обеих ног
+#                   гонки без обрезки, вердикты судьи, defer/repair/падения, таргеты;
+#   <stem>.run    — служебный маркер (argv/контекст), чтобы replay показывал состав запуска.
+# Ретроспектива «что работает, что нет» — `python -m lib.replay`.
+# LOG_DIR можно перенести (LOG_DIR в .env или в окружении); относительный — от корня.
+LOG_DIR = (os.getenv("LOG_DIR", "").strip() or os.path.join(ROOT, "logs"))
+if not os.path.isabs(LOG_DIR):
+    LOG_DIR = os.path.join(ROOT, LOG_DIR)
+LOG_ENABLED = os.getenv("LOG_ENABLED", "1") == "1"
+LOG_KEEP_RUNS = int(os.getenv("LOG_KEEP_RUNS", "60"))   # сколько прогонов хранить (тройки .log/.jsonl/.run)
+LOG_VERBOSE = os.getenv("LOG_VERBOSE", "1") == "1"      # доп. подробности в консоль+лог
+LOG_RAW = os.getenv("LOG_RAW", "1") == "1"              # писать полные сырые ответы моделей
+LOG_LIVE_PRINT = os.getenv("LOG_LIVE_PRINT", "1") == "1"  # дублировать события в консоль (1 = человек видит live)
 
 TG_API = "https://api.telegram.org"

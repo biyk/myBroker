@@ -16,7 +16,8 @@ from datetime import date, datetime, timedelta
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from .instruments import INSTRUMENT_MAP, in_portfolio
-from . import agent, attachments, config, fslock, llm, metrics, prices, targets, tickers, working
+from . import (agent, attachments, config, fslock, llm, metrics, prices, runlog, targets,
+               tickers, working)
 
 
 # ---------------------------------------------------------------- helpers
@@ -118,21 +119,29 @@ def _plate(name, ticker, target, stop, price, mdate, in_pf, added, flag, how="")
 def _process_message(idx, total, msg):
     """Одно сообщение целиком: вложение -> (laya/race для текста | JSON-агент) ->
     судья -> коммит. Возвращает 'done'|'skip'|'fail'."""
+    runlog.set_ctx(msg_id=msg["id"], pass_kind="text+attach")
     print(f"[{idx}/{total}] msg_id={msg['id']} ({msg['date']})", flush=True)
+    runlog.event("message_start", idx=idx, total=total, date=msg.get("date"),
+                 source=msg.get("source"), n_attachments=len(msg.get("attachments") or []),
+                 text=msg["text"])
     try:
         att_text = _attachment_text(msg) if msg["attachments"] else ""
         combined = (msg["text"] + "\n\n" + att_text).strip()
         if not combined:
+            runlog.event("message_end", outcome="skip", reason="пустой текст без вложений")
             return "skip"
         # единая точка laya/race-ветки + судьи + коммита (_extract_judge_commit)
         final = _extract_judge_commit(msg, msg["text"], att_text)
         nsig = len((final or {}).get("signals", []))
         nbond = len((final or {}).get("bonds", []))
         print(f"    ✓ сигналов={nsig} облигаций={nbond}", flush=True)
+        runlog.event("message_end", outcome="done", n_signals=nsig, n_bonds=nbond)
         return "done"
     except Exception as e:
         metrics.inc("messages_failed")
         print(f"    ✗ msg_id={msg['id']}: агент/судья не справились — {e}", flush=True)
+        runlog.error(msg_id=msg["id"], exc=e, outcome="fail",
+                     stage="agent+judge")
         return "fail"
 
 
@@ -243,19 +252,29 @@ def _extract_judge_commit(msg, message_text, attachment_text):
     Возвращает финальное извлечение (по тикерам из него MOEX-трек греет кэш цен).
     Для ЧИСТОГО ТЕКСТА (без вложений) включена laya/race ветка: Laya решает "облигации/
     акции/сколько", bond-ветка вытаскивает ISIN, акция извлекается гонкой текстом.
-    'несколько' → defer (в deferred_msg_ids, не коммитится); провал race → старый JSON-путь."""
+    'несколько' → defer (в deferred_msg_ids, не коммитится); провал race → старый JSON-путь.
+
+    На выходе всегда пишет событие `commit`: каким путём пошли, что решил судья,
+    что легло в working.json — это и есть единица ретроспективы по конкретному msg_id."""
     combined = (message_text + "\n\n" + attachment_text).strip()
     if not combined:
         return None
+    runlog.set_ctx(msg_id=msg["id"], pass_kind="attach" if attachment_text else "text")
     with metrics.span("message_total"):
         extraction = None
+        branch = "json_agent"
         if not attachment_text and agent.laya_race_enabled():
+            branch = "laya_race"
             res = agent.laya_extract(message_text)
             if res == "deferred":
                 working.add_deferred(msg["id"], "laya: несколько бумаг", msg["date"])
                 print(f"      [{msg['id']}] ⏭ отложено: несколько бумаг", flush=True)
+                runlog.event("commit", branch=branch, outcome="deferred",
+                             defer_reason="laya: несколько бумаг", committed=False)
                 return None
             extraction = res
+            if extraction is None:
+                branch = "json_agent_after_race"   # гонка не справилась → старый агент
         if extraction is None:
             extraction = agent.extract_signals(msg["id"], message_text, attachment_text)
         empty = not extraction.get("signals") and not extraction.get("bonds")
@@ -263,10 +282,16 @@ def _extract_judge_commit(msg, message_text, attachment_text):
             # судья дорог и на «тут ничего нет» не думает: проверять нечего
             metrics.inc("judge_skipped_empty")
             verified, final, problems = True, extraction, []
+            runlog.event("judge_skipped", reason="извлечение пустое — проверять нечего")
         else:
             verified, final, problems = agent.judge_extraction(
                 message_text, attachment_text, extraction)
+        n_sig = len(final.get("signals") or [])
+        n_bond = len(final.get("bonds") or [])
         working.commit(msg["id"], msg["date"], final, msg["source"], verified)
+        runlog.event("commit", branch=branch, verified=bool(verified), problems=problems,
+                     n_signals=n_sig, n_bonds=n_bond, empty=bool(empty),
+                     extraction=final, committed=True)
     for p in problems:
         print(f"      [{msg['id']}][судья] {p}", flush=True)
     if not verified:
@@ -284,8 +309,9 @@ def _agent_worker(agent_q, ticker_q, moex_enabled, state):
         if task is _STOP:
             break
         _worker_slot_acquire()
+        msg = task["msg"]
+        runlog.set_ctx(msg_id=msg["id"], pass_kind=task["kind"])
         try:
-            msg = task["msg"]
             try:
                 if task["kind"] == "text":
                     final = _extract_judge_commit(msg, msg["text"], "")
@@ -301,6 +327,8 @@ def _agent_worker(agent_q, ticker_q, moex_enabled, state):
                 state.mark_fail()
                 metrics.inc("messages_failed")
                 print(f"    ✗ msg_id={msg['id']} ({task['kind']}): {type(e).__name__}: {e}", flush=True)
+                runlog.error(msg_id=msg["id"], exc=e, pass_kind=task["kind"],
+                             stage="agent_worker")
         finally:
             _worker_slot_release()
 
@@ -314,8 +342,9 @@ def _attach_worker(attach_q, agent_q, n_agents):
             break
         msg, att = item
         label = att[0] if isinstance(att, tuple) else os.path.basename(att)
+        runlog.set_ctx(msg_id=msg["id"], pass_kind="attach", attachment=label)
         try:
-            if isinstance(att, tuple):        # telegram-источник: уже распознано в sources
+            if isinstance(att, tuple):      # telegram-источник: уже распознано в sources
                 recognized = att[1]
                 kind = "telegram"
             else:
@@ -327,10 +356,13 @@ def _attach_worker(attach_q, agent_q, n_agents):
             else:
                 metrics.inc("attachment_ready")
             print(f"    [вложение] ✓ {label} ({len(recognized)} зн.)", flush=True)
+            runlog.event("attach_parsed", parse_kind=kind, chars=len(recognized),
+                         text=recognized)
             agent_q.put({"kind": "attach", "msg": msg, "att": att, "recognized": recognized})
         except Exception as e:
             metrics.inc("attachment_failures")
             print(f"    [вложение] ошибка разбора {label}: {e}", flush=True)
+            runlog.error(msg_id=msg["id"], exc=e, stage="attach", attachment=label)
     # трек 1 кладёт _STOP в attach_q последним (после всех текстовых задач), значит
     # все attach-задачи уже перешли в agent_q -> теперь можно закрывать очередь агентов
     for _ in range(n_agents):
@@ -377,29 +409,39 @@ def _moex_prefetch_worker(ticker_q):
             time.sleep(config.PRICE_PAUSE)   # между ЖИВЫМИ запросами, бан недопустим
         try:
             prices.fetch_price(ticker)
+            runlog.vprint(f"  [MOEX] префетч {ticker} ✓")
         except Exception as e:
             metrics.inc("moex_prefetch_failures")
             print(f"  [MOEX] префетч {ticker}: {e}", flush=True)
+            runlog.event("moex_prefetch_error", ticker=ticker, error=str(e))
         fetched_prev = True
 
 
-def run_produce_phase(messages, no_fetch=False):
+def run_produce_phase(messages, no_fetch=False, force=False):
     """Три параллельных трека-производителя + пул агентов, барьер join в конце.
     (1) сообщения -> текстовые задачи; (2) вложения -> разбор -> задачи агентам;
     (3) MOEX-префетч цен/купонов (один сетевой потребитель). Извлечение по варианту B:
-    текст и каждое вложение — независимые проходы, слияние на коммите."""
+    текст и каждое вложение — независимые проходы, слияние на коммите.
+    force=True — не смотреть на processed_msg_ids/deferred_msg_ids: точечный перепрогон,
+    чтобы увидеть в журнале, что сейчас решает модель (обычно в паре с --dry-run)."""
     backend = (f"OmniRouter {config.OMNI_MODEL}" if config.TEXT_BACKEND == "omni"
                else f"LM Studio {config.MODEL_PRIMARY}")
     print(f"\n=== ПРОИЗВОДСТВО: {len(messages)} сообщений, активных агентов={config.MAX_AGENTS} "
-          f"(нитей в пуле втрое больше: LM-вејтеры не считаются), текст→{backend}, "
+          f"(нитей в пуле втрое больше: LM-вейтеры не считаются), текст→{backend}, "
           f"зрение→LM Studio (сериализовано, одна модель {config.MODEL_PRIMARY}), MOEX→"
           f"{'выключен (--no-fetch)' if no_fetch else 'префетч'} ===", flush=True)
     todo = []
     for msg in messages:
-        if working.is_processed(msg["id"]) or working.is_deferred(msg["id"]):
+        if not force and (working.is_processed(msg["id"]) or working.is_deferred(msg["id"])):
             metrics.inc("messages_skipped_already_processed")
+            runlog.event("message_skipped", msg_id=msg["id"],
+                         reason="уже в processed_msg_ids/deferred_msg_ids (working.json)")
         else:
             todo.append(msg)
+    runlog.event("produce_plan", messages_total=len(messages), todo=len(todo),
+                 skipped=len(messages) - len(todo), active_agents=config.MAX_AGENTS,
+                 moex=(not no_fetch), text_backend=config.TEXT_BACKEND,
+                 force=bool(force), laya_enabled=bool(config.LAYA_ENABLED))
 
     agent_q = queue.Queue()
     attach_q = queue.Queue()
@@ -414,7 +456,7 @@ def run_produce_phase(messages, no_fetch=False):
         moex_thread.start()
 
     _reset_work_slots(config.MAX_AGENTS)
-    # В пуле втрое больше нитей, чем активных слотов: LM-вејтеры не должны
+    # В пуле втрое больше нитей, чем активных слотов: LM-вейтеры не должны
     # съедать возможность работать у других. MAX_AGENTS=2 → 6 нитей, 2 активных.
     n_active = max(1, config.MAX_AGENTS)
     n_pool = max(1, min(3 * n_active, len(todo))) if todo else 1
@@ -433,7 +475,12 @@ def run_produce_phase(messages, no_fetch=False):
 
     # трек 1 — в этой нити: выдаём текстовые задачи и задачи разбора вложений
     with metrics.span("produce"):
-        for msg in todo:
+        for idx, msg in enumerate(todo, 1):
+            # чем именно кормим модель: полный текст сообщения в журнал (без обрезки).
+            # Без него вопрос «почему агент решил именно так» неразрешим ретроспективно
+            runlog.event("message_start", idx=idx, total=len(todo), msg_id=msg["id"],
+                         date=msg.get("date"), source=msg.get("source"),
+                         n_attachments=len(msg.get("attachments") or []), text=msg["text"])
             if msg["text"].strip():
                 agent_q.put({"kind": "text", "msg": msg})
             for att in msg.get("attachments", []):
@@ -448,6 +495,7 @@ def run_produce_phase(messages, no_fetch=False):
             moex_thread.join()
 
     metrics.inc("messages_done", state.done)
+    runlog.event("produce_done", done=state.done, fail=state.fail, todo=len(todo))
     print(f"ПРОИЗВОДСТВО готово: сообщений={state.done} ошибок={state.fail}", flush=True)
 
 
@@ -480,11 +528,14 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
     """Один сигнал: резолв -> цена -> уровни в TARGETS. Возвращает предыдущий тикер
     (нужен, чтобы выдерживать паузу между запросами цен)."""
     sid = s.get("sid")
+    runlog.set_ctx(msg_id=s.get("msg_id"), sid=sid, pass_kind="final_targets")
     ticker, reason = _resolve_ticker(s)
     if not ticker:
         metrics.inc("tickers_unresolved")
         print(f"  [{idx}/{total}] [?] тикер не определён ({reason}): "
               f"'{s.get('name')}' / код '{s.get('ticker')}'", flush=True)
+        runlog.event("target_skipped", stage="final", outcome="unresolved",
+                     reason=reason, name=s.get("name"), raw_ticker=s.get("ticker"))
         working.mark_signal_processed(sid, "unresolved",
                                      msg_id=s.get("msg_id"), ticker=s.get("ticker"))
         return prev_ticker
@@ -494,6 +545,8 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
         metrics.inc("unverified_not_applied")
         print(f"  [{idx}/{total}] [!] {s.get('name')}: verified=false — в TARGETS не пишу, "
               f"статус unverified", flush=True)
+        runlog.event("target_skipped", stage="final", outcome="unverified", ticker=ticker,
+                     name=s.get("name"), signal=s)
         working.mark_signal_processed(sid, "unverified",
                                      msg_id=s.get("msg_id"), ticker=s.get("ticker"))
         return prev_ticker
@@ -506,6 +559,8 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
     if price is None:
         print(f"      цена недоступна — останется pending, повторим при следующем запуске",
               flush=True)
+        runlog.event("target_skipped", stage="final", outcome="price_unavailable",
+                     ticker=ticker, name=name)
         return ticker
 
     direction = _direction(s, sid)
@@ -545,6 +600,9 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
         metrics.inc("signals_without_levels")
         print(f"      в источнике нет ни одного числа (только взгляд/объёмы/новость) — "
               f"в TARGETS ничего не пишу", flush=True)
+        runlog.event("target_skipped", stage="final", outcome="no_levels", ticker=ticker,
+                     name=name, signal=s,
+                     reason="в источнике нет ни target, ни %, ни стопа")
         working.mark_signal_processed(sid, "done",
                                      msg_id=s.get("msg_id"), ticker=s.get("ticker"))
         return ticker
@@ -558,6 +616,8 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
         # поэтому статус lock_timeout (повторится в следующем прогоне), а не done
         metrics.inc("target_lock_timeouts")
         print(f"      ✗ запись в {ticker} НЕ ВЫПОЛНЕНА: {e}", flush=True)
+        runlog.event("target_write_failed", stage="final", outcome="lock_timeout",
+                     ticker=ticker, error=str(e))
         working.mark_signal_processed(sid, "lock_timeout",
                                      msg_id=s.get("msg_id"), ticker=s.get("ticker"))
         return ticker
@@ -576,6 +636,11 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
                              "breached": list(rules["breached"]), "sid": sid})
     _plate(name, ticker, target, stop, price, s.get("date"), in_portfolio(ticker), added,
            flag, "; ".join(how))
+    runlog.event("target_written", stage="final", outcome="done", ticker=ticker, name=name,
+                 price=price, direction=direction, levels=entries, added=len(added),
+                 how="; ".join(how), swept=rules["swept"], closed=rules["closed"],
+                 breached=rules["breached"], in_portfolio=bool(in_portfolio(ticker)),
+                 expired_flag=bool(flag))
     working.mark_signal_processed(sid, "done",
                                  msg_id=s.get("msg_id"), ticker=s.get("ticker"))
     return ticker
@@ -607,15 +672,32 @@ def run_bonds_stage():
 
 # ---------------------------------------------------------------- ФИНАЛ (после барьера)
 def run_final_phase():
-    """Последовательно, после завершения производства, четыре вывода:
+    """Последовательно, после завершения производства, пять выводов:
     1) таргеты QUIK (из прогретого кэша цен), 2) HTML купонов, 3) интересные бонды,
-    4) список акций к продаже (пробитые красные стопы из шага 1)."""
-    print("\n=== ФИНАЛ: таргеты / купоны / бонды / продажа ===", flush=True)
+    4) список акций к продаже (пробитые красные стопы из шага 1),
+    5) ISIN интересных облигаций в interesting_bonds.md (резолв через MOEX, дописать новые)."""
+    print("\n=== ФИНАЛ: таргеты / купоны / бонды / продажа / ISIN ===", flush=True)
     with metrics.span("final"):
         sell = run_targets_stage()          # 1) + сбор пробитых стопов
         _render_coupon_html()               # 2) HTML купонов
         _interesting_bonds_report()         # 3) интересные бонды
         _sell_report(sell)                   # 4) список к продаже
+        _interesting_bonds_isin()            # 5) ISIN → interesting_bonds.md (новые)
+
+
+def _interesting_bonds_isin():
+    """Шаг 5 финала: собрать ISIN по working.json:bonds через MOEX и дописать НОВЫЕ
+    в interesting_bonds.md (в столбик). live-резолв по бумагам; сбой MOEX не роняет прогон."""
+    try:
+        from . import interesting_bonds
+        _merged, new = interesting_bonds.run(live=True, verbose=False)
+        runlog.event("interesting_bonds_isin", total=len(_merged), new=len(new),
+                     new_isins=new)
+        print(f"  [бонды→ISIN] в списке {len(_merged)}, новых добавлено {len(new)}"
+              + (f": {', '.join(new)}" if new else ""), flush=True)
+    except Exception as e:
+        metrics.inc("interesting_bonds_failures")
+        print(f"  [бонды→ISIN] не собрано: {type(e).__name__}: {e}", flush=True)
 
 
 def _render_coupon_html(months=12):
@@ -675,6 +757,9 @@ def _interesting_bonds_report():
         metrics.inc("bonds_reported")
         print(f"  - {name}  ISIN: {isin or '(нет ISIN)'}  SECID: {secid or '—'}"
               f"  Ближайшая выплата: {nearest or '—'}  [{b.get('date','')}]")
+        runlog.event("bond_reported", msg_id=b.get("msg_id"), name=name, isin=isin,
+                     secid=secid, nearest=nearest, coupon_note=b.get("coupon_note"),
+                     date=b.get("date"))
     bc.save_coupon_cache(cache) if bond_map else None
 
 
@@ -689,4 +774,6 @@ def _sell_report(sell):
         return
     for r in uniq.values():
         print(f"  🚨 {r['name']} ({r['ticker']}): цена {r['price']} ниже стопа {r['breached']}")
+        runlog.event("sell_signal", ticker=r["ticker"], name=r["name"], price=r["price"],
+                     breached=r["breached"], sid=r.get("sid"))
     print(f"Итого к продаже: {len(uniq)} инструментов (источник — пробитые TARGETS).", flush=True)

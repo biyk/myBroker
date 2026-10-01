@@ -29,6 +29,7 @@ OFFLINE = [
     "tests/test_laya_decide.py",
     "tests/test_extract_calibrate.py",
     "tests/test_extract_e2e_offline.py",
+    "tests/test_runlog.py",
     "tests/verify_targets.py",
 ]
 

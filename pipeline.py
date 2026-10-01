@@ -10,7 +10,7 @@
     $env:PYTHONIOENCODING='utf-8'; python pipeline.py
     python pipeline.py --limit 2            # отладка: только 2 сообщения
     python pipeline.py --ids 1091309,1091552  # точечный перепрогон конкретных msg_id
-    python pipeline.py --agents 2           # одновременно РАБОТАЮЩИХ агентов (нитей в пуле 3×, LM-вејтеры не считаются)
+    python pipeline.py --agents 2           # одновременно РАБОТАЮЩИХ агентов (нитей в пуле 3×, LM-вейтеры не считаются)
     python pipeline.py --model auto/tools    # модель OmniRouter для агента-извлекателя
     python pipeline.py --judge-model auto/tools   # модель судьи (по умолчанию тоже auto/tools, быстрый)
     python pipeline.py --backend lm         # текст на LM Studio (без OmniRouter)
@@ -21,6 +21,14 @@
     python pipeline.py --no-fetch           # без сети: отключить MOEX-трек
     python pipeline.py --source telegram     # источник принудительно
     python pipeline.py --prune-cache-only    # только почистить старый price_cache/
+    python pipeline.py --dry-run --limit 5   # прогон ради ЛОГОВ: ничего не пишется
+    python pipeline.py --dry-run --force --ids 1091308   # перепрогон вчерашнего сообщения
+                                                       # и разобрать, что решили модели
+
+Журнал прогона (по умолчанию включён): logs/run_<ts>.log — весь вывод дословно,
+logs/run_<ts>.jsonl — структурированные события (решения, сырые ответы моделей,
+вердикты судьи, defer/repair/падения). Разбор ретроспективы: python -m lib.replay
+(runs | blame | decisions | show <msg_id> | tail). Отключить: LOG_ENABLED=0 в .env.
 
 Распределение по серверам: распознавание картинок и PDF без текстового слоя —
 LM Studio (строго последовательно, параллельное зрение роняет сервер), агент и судья —
@@ -33,13 +41,69 @@ import os
 import re
 import sys
 import argparse
+import hashlib
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)   # все пути в lib/ — абсолютные от корня проекта
 
-from lib import config, llm, metrics, prices, sources, stages  # noqa: E402
+from lib import config, llm, metrics, prices, runlog, sources, stages  # noqa: E402
+
+
+def _h(s):
+    """Короткая подпись промпта: изменил формулировку — в истории метрик это видно."""
+    return hashlib.sha1((s or "").encode("utf-8")).hexdigest()[:8]
+
+
+def _run_context(args):
+    """Чем именно гоняли этот прогон. Пишется в logs/<stem>.run и в снимок метрик —
+    без него два прогона в истории неотличимы, и «что стало лучше/хуже» проверить нельзя."""
+    from lib import agent as _agent
+    return {
+        "source": args.source,
+        "dry_run": bool(args.dry_run),
+        "limit": args.limit or None,
+        "ids": args.ids or None,
+        "force": bool(args.force),
+        "no_fetch": bool(args.no_fetch),
+        "produce_only": bool(args.produce_only),
+        "final_only": bool(args.final_only),
+        "max_agents": config.MAX_AGENTS,
+        "text_backend": config.TEXT_BACKEND,
+        "agent_model": config.OMNI_MODEL if config.TEXT_BACKEND == "omni" else config.MODEL_PRIMARY,
+        "judge_model": config.OMNI_JUDGE_MODEL or config.OMNI_MODEL,
+        "judge_thinking": "off" if config.JUDGE_DISABLE_THINKING else "on",
+        "vision_model": config.MODEL_PRIMARY,
+        "laya_enabled": bool(config.LAYA_ENABLED),
+        "laya_model": config.LAYA_MODEL,
+        "race_model_lm": config.RACE_MODEL_LM,
+        "race_model_omni": config.RACE_MODEL_OMNI,
+        "race_backend": config.RACE_BACKEND or "race",
+        "prompt_extract": _h(_agent.EXTRACT_PROMPT),
+        "prompt_race": _h(_agent.RACE_PROMPT),
+        "prompt_judge": _h(_agent.JUDGE_PROMPT),
+        "prompt_bonds": _h(_agent.BONDS_PROMPT),
+    }
+
+
+def _install_dry_run():
+    """Сухой прогон: модели работают полностью и оседают в logs/, но на диске ничего
+    не меняется. Границы записи подменяются здесь, а не флагами в глубине lib/ —
+    lib/ не должен знать про CLI-режимы.
+    Что глушится: working.json (коммиты/defer/status), TARGETS (уровни и ценовые
+    правила), кэш распознавания вложений (зрение снова гоняется живьём — его и хотим
+    увидеть в логах). Не глушится: logs/ и temp/metrics.json (это и есть цель прогона)."""
+    from lib import attachments, targets, working
+
+    working.commit = lambda *a, **k: (0, 0)
+    working.add_deferred = lambda *a, **k: False
+    working.mark_signal_processed = lambda *a, **k: None
+    targets.add_levels = lambda *a, **k: []
+    targets.apply_price_rules = lambda *a, **k: {"swept": [], "closed": [],
+                                                 "stops": [], "breached": []}
+    attachments._save_cache = lambda *a, **k: None
+    runlog.event("dry_run", note="запись в working.json/TARGETS/кэш вложений отключена")
 
 
 def main():
@@ -59,12 +123,15 @@ def main():
     ap.add_argument("--ids", default="",
                     help="только эти msg_id через запятую — точечный перепрогон "
                          "(например после пересборки PDF текстовым слоем)")
+    ap.add_argument("--force", action="store_true",
+                    help="не смотреть на processed_msg_ids/deferred_msg_ids: перепрогонять "
+                         "сообщение заново (обычно в паре с --dry-run, чтобы разобрать логи)")
     ap.add_argument("--keep-cache", action="store_true",
                     help="не чистить старый price_cache/ (по умолчанию чистится)")
     ap.add_argument("--prune-cache-only", action="store_true",
                     help="только удалить устаревший кэш цен и выйти")
     ap.add_argument("--agents", type=int, default=0,
-                    help="одновременно РАБОТАЮЩИХ агентов (LM-вејтеры не считаются; "
+                    help="одновременно РАБОТАЮЩИХ агентов (LM-вейтеры не считаются; "
                          "нитей в пуле 3×) — переопределяет MAX_AGENTS")
     ap.add_argument("--model", default="", help="модель OmniRouter для агента-извлекателя")
     ap.add_argument("--judge-model", default="",
@@ -77,6 +144,11 @@ def main():
                     help="выключить Laya/гонку: текст идёт на старый JSON-агент")
     ap.add_argument("--stop-laya", action="store_true",
                     help="остановить Laya worker-процесс и выйти")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="прогон ради журнала: модели работают и пишутся в logs/, но "
+                         "working.json, TARGETS и кэш вложений не меняются")
+    ap.add_argument("--no-log", dest="log", action="store_false",
+                    help="не поднимать журнал прогона (по умолчанию поднимается)")
     args = ap.parse_args()
 
     if args.laya is False:
@@ -100,6 +172,24 @@ def main():
         config.OMNI_JUDGE_MODEL = args.judge_model
     if args.backend:
         config.TEXT_BACKEND = args.backend
+
+    # ── ЖУРНАЛ ПРОГОНА: поднимаем до первого сетевого удара, чтобы в лог попало всё.
+    # С этого момента print идёт и в консоль, и в logs/<stem>.log; события — в .jsonl.
+    if not args.log:
+        config.LOG_ENABLED = False
+    ctx = _run_context(args)
+    stem = runlog.start(context=ctx)
+    metrics.set_context(**ctx)
+    if stem:
+        print(f"[LOG] журнал прогона: {runlog.log_path()}\n"
+              f"      события:      {runlog.jsonl_path()}", flush=True)
+    else:
+        print("[LOG] журналирование выключено (--no-log / LOG_ENABLED=0)", flush=True)
+    if args.dry_run:
+        _install_dry_run()
+        print("🧪 DRY-RUN: модели работают и логируются, но working.json, TARGETS и\n"
+              f"    кэш вложений НЕ меняются. Метрики прогона: {config.METRICS_FILE}",
+              flush=True)
 
     if not args.keep_cache:
         removed = prices.prune_cache(keep_days=config.PRICE_CACHE_KEEP_DAYS)
@@ -155,17 +245,23 @@ def main():
                 print(f"Точечный перепрогон msg_id {sorted(want)}: сообщений {len(messages)}", flush=True)
             if args.limit:
                 messages = messages[:args.limit]
-            stages.run_produce_phase(messages, no_fetch=args.no_fetch)
+            stages.run_produce_phase(messages, no_fetch=args.no_fetch, force=args.force)
 
     if args.produce_only:
         print("\n🏁 Только производство. Финал пропущен (--produce-only). Состояние: working.json", flush=True)
         metrics.print_summary()
+        runlog.finish("produce_only")
         return
 
     # ── ФАЗА ФИНАЛА: последовательно, все четыре вывода (после барьера производства)
     stages.run_final_phase()
     print("\n🏁 Пайплайн завершён. Состояние: working.json", flush=True)
     metrics.print_summary()
+    if stem:
+        print(f"🏁 Журнал: {runlog.log_path()}\n   События: {runlog.jsonl_path()}\n"
+              f"   Разбор: python -m lib.replay runs | decisions | show <msg_id> | blame",
+              flush=True)
+    runlog.finish("ok")
 
 
 if __name__ == "__main__":
