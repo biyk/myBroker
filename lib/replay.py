@@ -141,6 +141,7 @@ OUTCOME_NOTES = {
     "bonds_only": "✓ только облигации, акций нет",
     "noise_gate": "✓ шум-гейт: эмитент не назван → сигнала нет (галлюцинацию не плодим)",
     "empty": "✓ пусто",
+    "split_parked": "⏭ атом отложен после дробления (2+ бумаг в одной неразделимой фразе)",
 }
 
 
@@ -159,6 +160,15 @@ def cmd_blame(args):
         print("\nИсходы текстовой ветки (laya_extract):")
         for outcome, n in Counter(r.get("outcome") for r in laya).most_common():
             print(f"  {n:4}  {outcome:<26} {OUTCOME_NOTES.get(outcome, '')}")
+
+    splits = [r for r in ev if r.get("kind") == "split"]
+    if splits:
+        n_seg = sum(r.get("n_segments", 0) or 0 for r in splits)
+        n_res = sum(r.get("n_resolved", 0) or 0 for r in splits)
+        n_park = sum(r.get("n_parked", 0) or 0 for r in splits)
+        whole = sum(1 for r in splits if r.get("decision") == "parked_whole")
+        print(f"\nДробление многобумажных (split): сообщений {len(splits)}, кусков {n_seg}, "
+              f"разобрано {n_res}, припарковано атомов {n_park}, целиком {whole}")
 
     race = [r for r in ev if r.get("kind") in ("race_parse", "race_winner", "race_timeout",
                                                "race_no_answer")]
@@ -209,10 +219,10 @@ def cmd_blame(args):
         print("\nКоммиты по веткам:")
         for br, n in Counter(r.get("branch") for r in commits).most_common():
             print(f"  {n:4}  {br}")
-        # defer — НЕ провал: сообщение припарковано в deferred_msg_ids, вердикта судьи
-        # у него нет по построению. Смешивать его с verified=false нельзя.
-        defer = [r for r in commits if r.get("outcome") == "deferred"]
-        decided = [r for r in commits if r.get("outcome") != "deferred"]
+        # defer/split_parked — НЕ провал: сообщение/атом припарковано в deferred_msg_ids,
+        # вердикта судьи у него нет по построению. Смешивать его с verified=false нельзя.
+        defer = [r for r in commits if r.get("outcome") in ("deferred", "split_parked")]
+        decided = [r for r in commits if r.get("outcome") not in ("deferred", "split_parked")]
         if defer:
             print(f"  ⏭ отложено (defer, в TARGETS не идёт): {len(defer)} — "
                   f"msg_ids: {sorted({r.get('msg_id') for r in defer}, key=str)}")

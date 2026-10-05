@@ -247,56 +247,99 @@ class _ProduceState:
             self.fail += 1
 
 
-def _extract_judge_commit(msg, message_text, attachment_text):
-    """Один проход извлечения (текст ИЛИ вложение): агент -> судья -> коммит.
-    Возвращает финальное извлечение (по тикерам из него MOEX-трек греет кэш цен).
-    Для ЧИСТОГО ТЕКСТА (без вложений) включена laya/race ветка: Laya решает "облигации/
-    акции/сколько", bond-ветка вытаскивает ISIN, акция извлекается гонкой текстом.
-    'несколько' → defer (в deferred_msg_ids, не коммитится); провал race → старый JSON-путь.
-
-    На выходе всегда пишет событие `commit`: каким путём пошли, что решил судья,
-    что легло в working.json — это и есть единица ретроспективы по конкретному msg_id."""
-    combined = (message_text + "\n\n" + attachment_text).strip()
-    if not combined:
-        return None
-    runlog.set_ctx(msg_id=msg["id"], pass_kind="attach" if attachment_text else "text")
-    with metrics.span("message_total"):
-        extraction = None
-        branch = "json_agent"
-        if not attachment_text and agent.laya_race_enabled():
-            branch = "laya_race"
-            res = agent.laya_extract(message_text)
-            if res == "deferred":
-                working.add_deferred(msg["id"], "laya: несколько бумаг", msg["date"])
-                print(f"      [{msg['id']}] ⏭ отложено: несколько бумаг", flush=True)
-                runlog.event("commit", branch=branch, outcome="deferred",
-                             defer_reason="laya: несколько бумаг", committed=False)
-                return None
-            extraction = res
-            if extraction is None:
-                branch = "json_agent_after_race"   # гонка не справилась → старый агент
-        if extraction is None:
-            extraction = agent.extract_signals(msg["id"], message_text, attachment_text)
-        empty = not extraction.get("signals") and not extraction.get("bonds")
-        if empty:
-            # судья дорог и на «тут ничего нет» не думает: проверять нечего
-            metrics.inc("judge_skipped_empty")
-            verified, final, problems = True, extraction, []
-            runlog.event("judge_skipped", reason="извлечение пустое — проверять нечего")
-        else:
-            verified, final, problems = agent.judge_extraction(
-                message_text, attachment_text, extraction)
-        n_sig = len(final.get("signals") or [])
-        n_bond = len(final.get("bonds") or [])
-        working.commit(msg["id"], msg["date"], final, msg["source"], verified)
-        runlog.event("commit", branch=branch, verified=bool(verified), problems=problems,
-                     n_signals=n_sig, n_bonds=n_bond, empty=bool(empty),
-                     extraction=final, committed=True)
+def _judge_commit_extraction(msg, seg_text, extraction, attachment_text, branch):
+    """Судья (если есть что проверять) + коммит ОДНОГО извлечения под реальным msg_id.
+    Пустое извлечение — судью не гоняем (дорог и не о чём). extraction=None → старый
+    JSON-агент на seg_text. Возвращает финальное извлечение (по тикерам MOEX-трек греет
+    кэш цен)."""
+    if extraction is None:
+        extraction = agent.extract_signals(msg["id"], seg_text, attachment_text)
+    empty = not extraction.get("signals") and not extraction.get("bonds")
+    if empty:
+        # судья дорог и на «тут ничего нет» не думает: проверять нечего
+        metrics.inc("judge_skipped_empty")
+        verified, final, problems = True, extraction, []
+        runlog.event("judge_skipped", reason="извлечение пустое — проверять нечего")
+    else:
+        verified, final, problems = agent.judge_extraction(
+            seg_text, attachment_text, extraction)
+    n_sig = len(final.get("signals") or [])
+    n_bond = len(final.get("bonds") or [])
+    working.commit(msg["id"], msg["date"], final, msg["source"], verified)
+    runlog.event("commit", branch=branch, verified=bool(verified), problems=problems,
+                 n_signals=n_sig, n_bonds=n_bond, empty=bool(empty),
+                 extraction=final, committed=True)
     for p in problems:
         print(f"      [{msg['id']}][судья] {p}", flush=True)
     if not verified:
         metrics.inc("messages_committed_unverified")
     return final
+
+
+def _park_atom(msg, seg):
+    """Неразделимый атом (в одной фразе 2+ бумаг) → паркуем с составным id
+    {msg_id}:{абзац}:{строка} вместо числового msg_id: адресно, чтобы будущий алгоритм
+    дошёл ровно до него (текст атома храним рядом)."""
+    p, l = seg.get("seg") or (0, 0)
+    comp = f"{msg['id']}:{p}:{l}"
+    working.add_deferred(comp, "не разделилось: несколько бумаг в одной фразе",
+                         msg["date"], text=seg.get("text", ""))
+    print(f"      [{comp}] ⏭ атом отложен: несколько бумаг", flush=True)
+    runlog.event("commit", branch="laya_race", outcome="split_parked", seg_id=comp,
+                 seg_text=seg.get("text", ""), committed=False)
+
+
+def _extract_judge_commit(msg, message_text, attachment_text):
+    """Один проход извлечения (текст ИЛИ вложение): агент -> судья -> коммит.
+    Возвращает финальное извлечение (по тикерам из него MOEX-трек греет кэш цен).
+    Для ЧИСТОГО ТЕКСТА включена laya/race ветка; при «нескольких бумагах» текст дробится
+    на абзацы→строки (agent.split_and_extract), и каждый делимый кусок идёт своим точным
+    путём — судья и коммит на каждый кусок. Неразделимый атом паркуется по составному id
+    {msg_id}:{абзац}:{строка}. Провал race на куске → старый JSON-агент на этот кусок.
+
+    На выходе пишет событие `commit` (по одному на закоммиченный кусок) — единица
+    ретроспективы по msg_id."""
+    combined = (message_text + "\n\n" + attachment_text).strip()
+    if not combined:
+        return None
+    runlog.set_ctx(msg_id=msg["id"], pass_kind="attach" if attachment_text else "text")
+    with metrics.span("message_total"):
+        # Вложение или laya/race выключена → старый JSON-агент на весь текст (как раньше).
+        if attachment_text or not agent.laya_race_enabled():
+            return _judge_commit_extraction(msg, message_text, None, attachment_text, "json_agent")
+        # Чистый текст: laya/race, при «нескольких бумагах» — дробление на куски.
+        segments = agent.split_and_extract(message_text)
+        # Одиночный случай (сообщение не резалось) — ровно прежний путь, ноль регресса.
+        if len(segments) == 1 and segments[0].get("seg") is None:
+            res = segments[0]["result"]
+            if res == "deferred":
+                working.add_deferred(msg["id"], "laya: несколько бумаг", msg["date"],
+                                     text=message_text)
+                print(f"      [{msg['id']}] ⏭ отложено: несколько бумаг", flush=True)
+                runlog.event("commit", branch="laya_race", outcome="deferred",
+                             defer_reason="laya: несколько бумаг", committed=False)
+                return None
+            return _judge_commit_extraction(msg, message_text, res, "", "laya_race")
+        # Несколько кусков: судья и коммит на каждый; для MOEX-трека агрегируем сигналы.
+        merged = {"signals": [], "bonds": []}
+        parked = 0
+        for seg in segments:
+            if seg["result"] == "deferred":
+                _park_atom(msg, seg)
+                parked += 1
+                continue
+            final = _judge_commit_extraction(msg, seg["text"], seg["result"], "",
+                                             "laya_race_split")
+            if final:
+                merged["signals"].extend(final.get("signals") or [])
+                merged["bonds"].extend(final.get("bonds") or [])
+        # Ничего не закоммитили, но что-то припарковано → паркуем и целое по числовому id,
+        # чтобы следующий прогон не дробил его заново (is_deferred по msg_id).
+        if not (merged["signals"] or merged["bonds"]) and parked:
+            working.add_deferred(msg["id"], "laya: несколько бумаг (после дробления)",
+                                 msg["date"], text=message_text)
+            return None
+        return merged if (merged["signals"] or merged["bonds"]) else None
 
 
 def _agent_worker(agent_q, ticker_q, moex_enabled, state):

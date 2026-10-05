@@ -27,6 +27,7 @@ OFFLINE = [
     "tests/test_cache_name.py",
     "tests/test_prune.py",
     "tests/test_laya_decide.py",
+    "tests/test_split_multi.py",
     "tests/test_extract_calibrate.py",
     "tests/test_extract_e2e_offline.py",
     "tests/test_runlog.py",

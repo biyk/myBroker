@@ -451,7 +451,7 @@ _ISSUER_STEMS = {
     "полимет": "PMEK", "pmek": "PMEK",
     "новат": "NVTK", "nvtk": "NVTK",
     "транснеф": "TRNFP", "trnfp": "TRNFP",
-    "сургут": "SIBN", "sibn": "SIBN",
+    "сургут": "SNGS", "sngs": "SNGS", "сибн": "SIBN", "sibn": "SIBN",
     "аэрофлот": "AFLT", "aflt": "AFLT",
     "совкомфлот": "FLOT", "flot": "FLOT",
     "черкиз": "CHZK", "chzk": "CHZK",
@@ -463,6 +463,37 @@ _ISSUER_STEMS = {
 def _distinct_issuers(low):
     """Мн-во CANON-идентификаторов эмитентов, упомянутых в тексте (по подстроке)."""
     return {iid for stem, iid in _ISSUER_STEMS.items() if stem in low}
+
+
+# 🔴 Слова из подвалов-хэштегов брокерских рассылок (#мосбиржа #инвестиции #акции
+# #аналитика #теханализ) и общие financial-термины. Это НЕ эмитенты, но они попадают
+# в [$#]-регулярку и раздувают счётчик «несколько бумаг» → ложный defer → молча
+# потерянные сигналы. ЗАМЕР 05.10 (run 20261005_161349): из-за них чистая карточка
+# RTKM (msg 2886) уехала в deferred и сгинула. Гасим категории на входе в issuers.
+_CATEGORY_WORDS = ("акци", "аналитик", "анализ", "инвестиц", "инвест", "теханализ",
+                   "мосбирж", "обзор", "прогноз", "рекомендац", "портфел", "новост",
+                   "риски", "драйвер", "дивиденд", "идея", "идеи", "сигнал")
+
+
+def _canon_issuer_token(tok):
+    """Токен из [$#]-регулярки → CANON эмитента по стему _ISSUER_STEMS, иначе верхний
+    регистр как есть. Регулярка обрезает токен до 6 знаков (#Сбербанк→'сберба'),
+    поэтому сопоставляем префиксы в обе стороны: иначе «$SBER» (латиница) и «#Сбербанк»
+    (кириллица) считаются ДВУМЯ разными эмитентами одного Сбера → ложный multi."""
+    t = tok.lower()
+    for stem, iid in _ISSUER_STEMS.items():
+        if t.startswith(stem) or stem.startswith(t):
+            return iid
+    return tok.upper()
+
+
+def _is_category_token(tok):
+    """Категорийное/подвальный хэштег-слово, а не эмитент. Латинские коды не трогаем
+    (это тикеры); кириллицу сверяем с _CATEGORY_WORDS в обе стороны (токен обрезан)."""
+    if not re.search(r"[А-Яа-яЁё]", tok):
+        return False
+    t = tok.lower()
+    return any(t.startswith(w) or (len(t) >= 4 and w.startswith(t)) for w in _CATEGORY_WORDS)
 
 
 def laya_race_enabled():
@@ -478,8 +509,16 @@ def _keyword_decision(text):
     low = text.lower()
     bonds = any(k in low for k in _BOND_KEYWORDS)
     stocks = any(k in low for k in _STOCK_HINTS) or bool(re.findall(r"\$[A-Za-zА-Яа-я]{2,6}", text))
-    issuers = set(t.upper() for t in re.findall(r"[$#]([A-Za-zА-Яа-я]{2,6})", text))
+    # Собираем эмитентов ОДНИМ каноническим представлением: [$#]-токены прогоняем через
+    # _canon_issuer_token (кириллица «#Сбербанк» и латиница «$SBER» сливаются в SBER),
+    # категорные хэштеги выбрасываем. Плюс recall по словам без знака (сбер/лукойл…).
+    issuers = set()
+    for tok in re.findall(r"[$#]([A-Za-zА-Яа-яЁё]{2,6})", text):
+        if _is_category_token(tok):
+            continue
+        issuers.add(_canon_issuer_token(tok))
     issuers |= _distinct_issuers(low)      # recall: эмитент назван простым словом без $/#
+    issuers.discard("ОФЗ")                 # индекс/облигации — не «несколько бумаг»
     stocks = stocks or bool(issuers)
     # Страховка от отрицания: «акций тут нет» содержит подстроку «акци» из _STOCK_HINTS,
     # но это ОТСУТСТВИЕ акций. Если названных эмитентов нет и текст явно отрицает акции —
@@ -820,15 +859,10 @@ def _signal_from_name(name):
             "quote": ""}
 
 
-def laya_extract(message_text):
-    """Текстовая ветка: Laya-решение → bond-ветка + гонка-извлечение одной акции.
-    -> 'deferred' (несколько бумаг) | None (laya/race не справились, нужен старый
-    JSON-путь) | {'signals':[...], 'bonds':[...]} (успех, можно на судью/коммит).
-
-    Обёртка нужна одной целью: ЗАПИСАТЬ исход на КАЖДОМ выходе, включая ранние
-    (laya недоступна, defer, только облигации, шум-гейт, ремонт сингла, фолбэк).
-    Без этого «что работает, а что нет» пришлось бы восстанавливать по метрикам."""
-    outcome, decision, result = _laya_extract_inner(message_text)
+def _record_laya(outcome, decision, result):
+    """Единая запись исхода текстовой ветки в журнал (laya_extract). Зовётся и
+    laya_extract, и split_and_extract — чтобы blame видел одиночный путь и верхний
+    уровень дробления одними и теми же событиями."""
     rec = {"outcome": outcome, "branch": "laya_race", "decision": decision}
     if isinstance(result, dict):
         rec["n_signals"] = len(result.get("signals") or [])
@@ -842,6 +876,19 @@ def laya_extract(message_text):
     elif outcome == "fallback_json":
         rec["defer_reason"] = "гонка не дала формата, классификатор не назвал бумагу -> старый JSON-агент"
     runlog.event("laya_extract", **rec)
+
+
+def laya_extract(message_text):
+    """Текстовая ветка: Laya-решение → bond-ветка + гонка-извлечение одной акции.
+    -> 'deferred' (несколько бумаг) | None (laya/race не справились, нужен старый
+    JSON-путь) | {'signals':[...], 'bonds':[...]} (успех, можно на судью/коммит).
+
+    Обёртка нужна одной целью: ЗАПИСАТЬ исход на КАЖДОМ выходе, включая ранние
+    (laya недоступна, defer, только облигации, шум-гейт, ремонт сингла, фолбэк).
+    Без этого «что работает, а что нет» пришлось бы восстанавливать по метрикам.
+    Дробление многобумажных сообщений — в split_and_extract (он зовёт этот же inner)."""
+    outcome, decision, result = _laya_extract_inner(message_text)
+    _record_laya(outcome, decision, result)
     return result
 
 
@@ -905,3 +952,95 @@ def _laya_extract_inner(message_text):
     extraction["bonds"] = bonds
     extraction["backend"] = backend
     return outcome, decision, extraction
+
+
+# ---------------------------------------------------------------- РАЗБИЕНИЕ МНОГОБУМАЖНЫХ СООБЩЕНИЙ
+# Узкая текстовая ветка (_laya_extract_inner) берёт ОДНУ бумагу: «несколько» → defer.
+# Раньше defer парковал ВСЁ сообщение и оно терялось целиком. Здесь дробим его на куски,
+# каждый из которых снова проходит decide: сначала абзацы (пустая строка), затем
+# строки/предложения внутри абзаца. Делимый кусок едет по точному однократному пути;
+# неразделимый атом (одна фраза про 2+ бумаги: «Сбер и Лукойл — 300 и 8500
+# соответственно») остаётся припаркованным с составным id {msg_id}:{абзац}:{строка}.
+# На старый JSON-агент атомы НЕ уводим — решение владельца: такие фразы редки, мороки с
+# ними больше, чем толку.
+_SPLIT_MAX_SEGMENTS = 40          # потолок кусков: защита от «дайджеста» на сотни вызовов
+
+
+def _is_defer(outcome):
+    return outcome in ("deferred", "deferred_race_multi")
+
+
+def _split_paragraphs(text):
+    """Абзацы — по пустой строке. Одиночный перевод строки НЕ граница абзаца (иначе
+    «Сбер\nтаргет 300» разъехалось бы): на строки абзац дробим вторым уровнем и только
+    когда он сам по себе всё ещё multi."""
+    return [p.strip() for p in re.split(r"\n[ \t]*\n", text) if p.strip()]
+
+
+def _split_lines(text):
+    """Строки/предложения внутри абзаца: режем по переводу строки и по [.!?…]+пробел,
+    НЕ трогая точки/запятые внутри чисел (8 500.50, 12,5, дата 12.09) — иначе парсер
+    разрежет цену пополам. Защита: цифры-разделитель-цифра временно подменяем \x01/\x02."""
+    guarded = re.sub(r"(?<=\d)\.(?=\d)", "\x01", text)
+    guarded = re.sub(r"(?<=\d),(?=\d)", "\x02", guarded)
+    parts = re.split(r"\n|(?<=[.!?…])\s+", guarded)
+    out = []
+    for p in parts:
+        p = p.replace("\x01", ".").replace("\x02", ",").strip()
+        if p:
+            out.append(p)
+    return out
+
+
+def split_and_extract(message_text):
+    """Текстовая ветка с дроблением многобумажных сообщений.
+
+    -> список сегментов {'seg', 'text', 'result', 'outcome'}:
+      • result — dict (на судью/коммит), None (нужен старый JSON-агент на этот кусок)
+        или строка 'deferred' (атом не разделился — вызывающий паркует по составному id);
+      • seg — None, если всё сообщение прошло одним куском (одиночная бумага: путь ровно
+        как раньше, ноль регресса), иначе кортеж (№абзаца, №строки) для id парковки.
+    laya_extract сохранён без изменений (его зовут тесты); добавлен лишь каскад дробления,
+    который запускается ТОЛЬКО когда весь текст дал defer."""
+    outcome, decision, result = _laya_extract_inner(message_text)
+    _record_laya(outcome, decision, result)
+    if not _is_defer(outcome):
+        return [{"seg": None, "text": message_text, "result": result, "outcome": outcome}]
+
+    metrics.inc("split_attempted")
+    paras = _split_paragraphs(message_text)
+    if len(paras) > _SPLIT_MAX_SEGMENTS:
+        metrics.inc("split_too_many")
+        runlog.event("split", decision="parked_whole", n_paragraphs=len(paras))
+        return [{"seg": None, "text": message_text, "result": "deferred", "outcome": outcome}]
+
+    segments = []
+    for p, para in enumerate(paras):
+        if len(segments) >= _SPLIT_MAX_SEGMENTS:
+            segments.append({"seg": (p, 0), "text": para, "result": "deferred",
+                             "outcome": "split_overflow"})
+            metrics.inc("split_too_many")
+            break
+        o1, _d1, r1 = _laya_extract_inner(para)
+        if not _is_defer(o1):
+            segments.append({"seg": (p, None), "text": para, "result": r1, "outcome": o1})
+            continue
+        sents = _split_lines(para)
+        if len(sents) <= 1:
+            # абзац = одна строка и она multi → не делим, паркуем атом
+            segments.append({"seg": (p, 0), "text": para, "result": "deferred", "outcome": o1})
+            continue
+        for l, sent in enumerate(sents):
+            o2, _d2, r2 = _laya_extract_inner(sent)
+            segments.append({"seg": (p, l), "text": sent,
+                             "result": ("deferred" if _is_defer(o2) else r2), "outcome": o2})
+
+    n_park = sum(1 for s in segments if s["result"] == "deferred")
+    n_ok = sum(1 for s in segments if isinstance(s["result"], dict)
+               and (s["result"].get("signals") or s["result"].get("bonds")))
+    metrics.inc("split_segments", len(segments))
+    metrics.inc("split_parked", n_park)
+    metrics.inc("split_resolved", n_ok)
+    runlog.event("split", n_segments=len(segments), n_resolved=n_ok, n_parked=n_park,
+                 outcomes=[s["outcome"] for s in segments])
+    return segments

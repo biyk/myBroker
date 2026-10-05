@@ -62,15 +62,20 @@ def is_deferred(msg_id):
     return any(d.get("id") == msg_id for d in load().get("deferred_msg_ids", []))
 
 
-def add_deferred(msg_id, reason, date=""):
-    """Отложить сообщение: НЕ обрабатывать сейчас, записать id с причиной для
-    последующего прохода другой модель/алгоритмом. Идемпотентно по msg_id."""
+def add_deferred(msg_id, reason, date="", text=""):
+    """Отложить сообщение/атом: НЕ обрабатывать сейчас, записать id с причиной для
+    последующего прохода другой модель/алгоритмом. Идемпотентно по id. `text` — сырой
+    текст куска (для атомов с составным id msg_id:абзац:строка), чтобы будущий проход
+    видел, что именно паркуем, не перечитывая исходный экспорт."""
     with Locked():
         data = load()
         deferred = data.setdefault("deferred_msg_ids", [])
         if any(d.get("id") == msg_id for d in deferred):
             return False
-        deferred.append({"id": msg_id, "reason": reason, "date": date})
+        rec = {"id": msg_id, "reason": reason, "date": date}
+        if text:
+            rec["text"] = text
+        deferred.append(rec)
         data["meta"].setdefault("deferred_count", 0)
         data["meta"]["deferred_count"] = len(deferred)
         _save_unlocked(data)
