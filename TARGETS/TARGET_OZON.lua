@@ -6,12 +6,14 @@
 
 -- ========== НАСТРОЙКА ЛИНИЙ ==========
 local Levels = {
-    { level = 3200, color = RGB(0, 200, 0),      date_start = 20260720, date_end = 20270720 },
     { level = 2500, color = RGB(255, 0, 0),      date_start = 20260720, date_end = 20270720 },
     { level = 4700, color = RGB(0, 200, 0),      date_start = 20260730, date_end = 20270730 },
     { level = 5450, color = RGB(0, 200, 0),      date_start = 20260730, date_end = 20270730 },
     { level = 5900, color = RGB(0, 200, 0),      date_start = 20260803, date_end = 20270804 },
     { level = 2632.5, color = RGB(255, 0, 0), date_start = 20260928, date_end = 20270923 }, -- auto sid=1091713-2 стоп_правило_90%
+    { level = 3405.8, color = RGB(0, 200, 0), date_start = 20261006, date_end = 20261103 }, -- auto sid=2895-1
+    { level = 2902.5, color = RGB(255, 0, 0), date_start = 20261006, date_end = 20261103 }, -- auto sid=2895-1 стоп_правило_90%
+    { level = 5000.0, color = RGB(0, 200, 0), date_start = 20261005, date_end = 20271005 }, -- auto sid=2890-1
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========

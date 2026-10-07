@@ -779,12 +779,16 @@ def extract_bonds(message_text):
     for isin in dict.fromkeys(re.findall(r"\bRU\d{2}[A-Z0-9]{8}\b", up)):
         seen.add(isin)
         bonds.append({"name": "", "isin": isin, "coupon_note": ""})
-    # названия — быстрый единственный бэкенд (LM), JSON не просим
+    # 🔴 Названия облигаций — ТЕКСТ, значит Omni (`text_chat`), а НЕ LM. Раньше сидело
+    # на `llm_chat` (LM, qwen3.6): текстовые bond-вызовы interleaved с фото занимали
+    # `_lm_lock` и прилетали в момент, когда LM как раз перегружала 35B-модель после
+    # вижен-payload → vision-attach падали (замер 05.10, run 20261005). Теперь LM —
+    # строго под зрение; Omni лёг → `text_chat` сам упадёт на LM (штатный фолбэк).
+    bmodel = config.OMNI_MODEL if (config.TEXT_BACKEND == "omni" and config.OMNI_KEY) else config.MODEL_PRIMARY
     try:
-        raw = llm.llm_chat(BONDS_PROMPT.format(message=message_text),
-                           max_tokens=config.RACE_MAX_TOKENS, temperature=0.0)
-        runlog.raw("lm", None, raw, parsed_ok=True, stage="bonds",
-                   model=config.MODEL_PRIMARY)
+        raw = llm.text_chat(BONDS_PROMPT.format(message=message_text),
+                            max_tokens=config.RACE_MAX_TOKENS, temperature=0.0)
+        runlog.raw("text", None, raw, parsed_ok=True, stage="bonds", model=bmodel)
     except Exception as e:
         metrics.inc("bond_extract_errors")
         print(f"    [bonds] быстрый вызов не удался: {type(e).__name__}: {e}", flush=True)

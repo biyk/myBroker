@@ -30,6 +30,13 @@ LM_ATTEMPTS = int(os.getenv("LM_ATTEMPTS", "3"))   # попыток с ОДНО�
 LM_CONNECT_TIMEOUT = 15
 LM_READ_TIMEOUT = 600
 MAX_LM_ATTEMPTS = LM_ATTEMPTS   # совместимость со старыми ссылками
+# Пауза между попытками LM растёт (×номер попытки) и удлинняется, когда ответ похож
+# на «сервер грузит модель» (HTTP 400 terminated / «Failed to load model» / 500):
+# тяжёлую 35B-модель LM Studio поднимает с диска 20–40 с, а flat-5с заставляем все
+# ретраи прилетать в тот же полуготовый сервер → теряем вложение (замер 05.10,
+# run 20261005: 6 vision-attach упали именно так).
+LM_RETRY_PAUSE = int(os.getenv("LM_RETRY_PAUSE", "5"))
+LM_RELOAD_PAUSE = int(os.getenv("LM_RELOAD_PAUSE", "20"))
 
 # --- OmniRouter (текстовые модели: агент-извлекатель и судья) ---
 # 🔴 ОДНА МОДЕЛЬ: при падении Omni после N попыток текст уходит сразу в LM Studio.

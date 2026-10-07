@@ -71,12 +71,25 @@ def llm_chat(content, max_tokens=2000, temperature=0.1, model=None):
             _after_lm_wait()
 
 
+def _lm_pause(last_err, attempt):
+    """Пауза перед повторным ударом в LM. Растёт с номером попытки; на ошибках вида
+    «сервер грузит модель» (load/abort/startup/terminated/500) берёт более длинный
+    LM_RELOAD_PAUSE: тяжёлую 35B LM Studio поднимает с диска 20–40 с, короткая пауза
+    возвращает запрос в полуготовый сервер и попытка сгорает впустую."""
+    reloadish = bool(re.search(
+        r"load|abort|startup|terminated|internal server|protocol|connection|50[0234]",
+        (last_err or ""), re.I))
+    step = config.LM_RELOAD_PAUSE if reloadish else config.LM_RETRY_PAUSE
+    return min(step * (attempt + 1), 90)
+
+
 def _llm_chat_locked(content, max_tokens, temperature, model=None):
     last_err = None
     metrics.inc("lm_calls_attempted")
-    # Одна модель, N попыток с паузой 5с (LM Studio перегружает модель после
+    total = max(1, config.LM_ATTEMPTS)
+    # Одна модель, N попыток с растущей паузой (LM Studio перегружает модель после
     # большого vision-payload — ранний ретрай приходит в тот же 500).
-    for _ in range(max(1, config.LM_ATTEMPTS)):
+    for attempt in range(total):
         model = model or config.MODEL_PRIMARY
         payload = {
             "model": model,
@@ -99,8 +112,10 @@ def _llm_chat_locked(content, max_tokens, temperature, model=None):
             last_err = f"{type(e).__name__}: {e}"
         metrics.inc("lm_errors")
         # после большого вижен-payload LM Studio часто перезагружает модель: секунды,
-        # а не доли — без паузы все попытки приходят в один и тот же 500
-        time.sleep(5)
+        # а не доли — без паузы все попытки приходят в один и тот же 500. После
+        # последней попытки не спим — сразу выходим из цикла и поднимаем исключение.
+        if attempt + 1 < total:
+            time.sleep(_lm_pause(last_err, attempt))
     raise RuntimeError(f"LM Studio недоступен: {last_err}")
 
 
