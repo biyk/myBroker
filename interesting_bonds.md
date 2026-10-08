@@ -1,38 +1,7 @@
 # Интересные облигации — ISIN
 
-> ISIN резолв через MOEX (live+offline); источник working.json:bonds (157 записей). Всего в списке: 62; новых добавлено: 0; сегодня пропущено: 60; игнорируется (убрано вручную): 1.
+> ISIN резолв через MOEX (live+offline); источник working.json:bonds (164 записей). Всего в списке: 31; новых добавлено: 0; сегодня пропущено: 64; игнорируется (убрано вручную): 32.
 
-
-RU000A108EH4
-RU000A108FS8
-RU000A108P79
-RU000A10A3Q3
-RU000A10A7C4
-RU000A10A7S0
-RU000A10ASC6
-RU000A10B0R6
-RU000A10B0S4
-RU000A10B1X2
-RU000A10B313
-RU000A10B3Q2
-RU000A10B8R9
-RU000A10B933
-RU000A10BFJ6
-RU000A10BNM4
-RU000A10BPN7
-RU000A10BVC8
-RU000A10C3M0
-RU000A10C5L7
-RU000A10C6P6
-RU000A10CKT3
-RU000A10CKZ0
-RU000A10CRC4
-RU000A10CSQ2
-RU000A10CU89
-RU000A10D4Y2
-RU000A10D4Z9
-RU000A10D517
-RU000A10DFN4
 RU000A10DG52
 RU000A10EC22
 RU000A10ECK5

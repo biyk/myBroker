@@ -252,8 +252,16 @@ def _judge_commit_extraction(msg, seg_text, extraction, attachment_text, branch)
     Пустое извлечение — судью не гоняем (дорог и не о чём). extraction=None → старый
     JSON-агент на seg_text. Возвращает финальное извлечение (по тикерам MOEX-трек греет
     кэш цен)."""
+    import time as _time
+    thread_name = threading.current_thread().name
+    t0 = _time.perf_counter()
+    print(f"      [judge_commit] {thread_name} msg_id={msg['id']} branch={branch} extraction={'есть' if extraction is not None else 'None'} attachment={'есть' if attachment_text else 'нет'}", flush=True)
     if extraction is None:
+        print(f"      [judge_commit] {thread_name} → extract_signals (старый JSON-агент) ...", flush=True)
+        t_ext = _time.perf_counter()
         extraction = agent.extract_signals(msg["id"], seg_text, attachment_text)
+        dt_ext = _time.perf_counter() - t_ext
+        print(f"      [judge_commit] {thread_name} ← extract_signals готов за {dt_ext:.1f}с: signals={len(extraction.get('signals') or [])} bonds={len(extraction.get('bonds') or [])}", flush=True)
     empty = not extraction.get("signals") and not extraction.get("bonds")
     if empty:
         # судья дорог и на «тут ничего нет» не думает: проверять нечего
@@ -261,8 +269,12 @@ def _judge_commit_extraction(msg, seg_text, extraction, attachment_text, branch)
         verified, final, problems = True, extraction, []
         runlog.event("judge_skipped", reason="извлечение пустое — проверять нечего")
     else:
+        print(f"      [judge_commit] {thread_name} → judge_extraction ...", flush=True)
+        t_judge = _time.perf_counter()
         verified, final, problems = agent.judge_extraction(
             seg_text, attachment_text, extraction)
+        dt_judge = _time.perf_counter() - t_judge
+        print(f"      [judge_commit] {thread_name} ← judge_extraction готов за {dt_judge:.1f}с verified={verified}", flush=True)
     n_sig = len(final.get("signals") or [])
     n_bond = len(final.get("bonds") or [])
     working.commit(msg["id"], msg["date"], final, msg["source"], verified)
@@ -273,6 +285,8 @@ def _judge_commit_extraction(msg, seg_text, extraction, attachment_text, branch)
         print(f"      [{msg['id']}][судья] {p}", flush=True)
     if not verified:
         metrics.inc("messages_committed_unverified")
+    dt_total = _time.perf_counter() - t0
+    print(f"      [judge_commit] {thread_name} msg_id={msg['id']} всего за {dt_total:.1f}с", flush=True)
     return final
 
 
@@ -347,19 +361,28 @@ def _agent_worker(agent_q, ticker_q, moex_enabled, state):
     MAX_AGENTS активных слотов), зрение уже сериализовано _lm_lock в llm. Если
     Omni падает и текст уходит на LM — нить освобождает свой слот активного
     агента и встаёт в очередь на LM; в это время слот занимает другая нить."""
+    import time as _time
+    thread_name = threading.current_thread().name
     while True:
+        t_get = _time.perf_counter()
         task = agent_q.get()
+        dt_get = _time.perf_counter() - t_get
         if task is _STOP:
+            print(f"      [agent_worker] {thread_name} получил _STOP (ждал {dt_get:.1f}с) → выход", flush=True)
             break
+        print(f"      [agent_worker] {thread_name} получил задачу (kind={task['kind']}, msg_id={task['msg']['id']}) после ожидания {dt_get:.1f}с", flush=True)
         _worker_slot_acquire()
         msg = task["msg"]
         runlog.set_ctx(msg_id=msg["id"], pass_kind=task["kind"])
         try:
+            t_work = _time.perf_counter()
             try:
                 if task["kind"] == "text":
                     final = _extract_judge_commit(msg, msg["text"], "")
                 else:
                     final = _extract_judge_commit(msg, msg["text"], task["recognized"])
+                dt_work = _time.perf_counter() - t_work
+                print(f"      [agent_worker] {thread_name} msg_id={msg['id']} готово за {dt_work:.1f}с", flush=True)
                 state.mark_done(msg["id"])
                 if moex_enabled and final:
                     for sig in final.get("signals", []):
@@ -379,14 +402,22 @@ def _agent_worker(agent_q, ticker_q, moex_enabled, state):
 def _attach_worker(attach_q, agent_q, n_agents):
     """Трек 2: одна нить разбора вложений. Зрение сериализовано _lm_lock внутри llm,
     PDF с текстовым слоем LM не трогает. Готовые тексты кладёт в очередь агентов."""
+    import time as _time
+    thread_name = threading.current_thread().name
     while True:
+        t_get = _time.perf_counter()
+        print(f"      [attach_worker] {thread_name} ждёт задачу из attach_q ...", flush=True)
         item = attach_q.get()
+        dt_get = _time.perf_counter() - t_get
         if item is _STOP:
+            print(f"      [attach_worker] {thread_name} получил _STOP (ждал {dt_get:.1f}с) → закрываю agent_q", flush=True)
             break
+        print(f"      [attach_worker] {thread_name} получил задачу после ожидания {dt_get:.1f}с", flush=True)
         msg, att = item
         label = att[0] if isinstance(att, tuple) else os.path.basename(att)
         runlog.set_ctx(msg_id=msg["id"], pass_kind="attach", attachment=label)
         try:
+            t_parse = _time.perf_counter()
             if isinstance(att, tuple):      # telegram-источник: уже распознано в sources
                 recognized = att[1]
                 kind = "telegram"
@@ -394,11 +425,12 @@ def _attach_worker(attach_q, agent_q, n_agents):
                 print(f"    [вложение] {label} ...", flush=True)
                 recognized = attachments.parse_attachment(att, msg["text"][:500])
                 kind = attachments.cached_kind(att)
+            dt_parse = _time.perf_counter() - t_parse
             if kind == "vision":
                 metrics.inc("vision_parses")
             else:
                 metrics.inc("attachment_ready")
-            print(f"    [вложение] ✓ {label} ({len(recognized)} зн.)", flush=True)
+            print(f"    [вложение] ✓ {label} ({len(recognized)} зн.) за {dt_parse:.1f}с", flush=True)
             runlog.event("attach_parsed", parse_kind=kind, chars=len(recognized),
                          text=recognized)
             agent_q.put({"kind": "attach", "msg": msg, "att": att, "recognized": recognized})
@@ -408,7 +440,8 @@ def _attach_worker(attach_q, agent_q, n_agents):
             runlog.error(msg_id=msg["id"], exc=e, stage="attach", attachment=label)
     # трек 1 кладёт _STOP в attach_q последним (после всех текстовых задач), значит
     # все attach-задачи уже перешли в agent_q -> теперь можно закрывать очередь агентов
-    for _ in range(n_agents):
+    for i in range(n_agents):
+        print(f"      [attach_worker] {thread_name} кладёт _STOP #{i+1}/{n_agents} в agent_q", flush=True)
         agent_q.put(_STOP)
 
 
@@ -431,7 +464,9 @@ def _moex_prefetch_worker(ticker_q):
     """Трек 3: ЕДИНСТВЕННЫЙ сетевой потребитель MOEX. Греет кэш купонов, затем берёт
     тикеры из ticker_q и прогревает price_cache строго последовательно с PRICE_PAUSE.
     Один потребитель => нет параллельных запросов => нет бана."""
+    import time as _time
     from lib.moex.price_cache import get_cached_price
+    thread_name = threading.current_thread().name
     try:
         _warm_bond_cache()
     except Exception as e:
@@ -440,22 +475,32 @@ def _moex_prefetch_worker(ticker_q):
     fetched_prev = False
     seen = set()
     while True:
+        t_get = _time.perf_counter()
+        print(f"      [moex] {thread_name} ждёт тикер из ticker_q ...", flush=True)
         ticker = ticker_q.get()
+        dt_get = _time.perf_counter() - t_get
         if ticker is _STOP:
+            print(f"      [moex] {thread_name} получил _STOP (ждал {dt_get:.1f}с) → выход", flush=True)
             break
+        print(f"      [moex] {thread_name} получил тикер {ticker} после ожидания {dt_get:.1f}с", flush=True)
         if not ticker or ticker in seen:
             continue
         seen.add(ticker)
         if get_cached_price(ticker) is not None:
+            print(f"      [moex] {ticker} уже в кэше — пропускаю", flush=True)
             continue                        # уже в кэше — сети нет, пауза не нужна
         if fetched_prev:
+            print(f"      [moex] пауза {config.PRICE_PAUSE}с перед запросом {ticker}", flush=True)
             time.sleep(config.PRICE_PAUSE)   # между ЖИВЫМИ запросами, бан недопустим
+        t_fetch = _time.perf_counter()
         try:
             prices.fetch_price(ticker)
-            runlog.vprint(f"  [MOEX] префетч {ticker} ✓")
+            dt_fetch = _time.perf_counter() - t_fetch
+            runlog.vprint(f"  [MOEX] префетч {ticker} ✓ за {dt_fetch:.1f}с")
         except Exception as e:
+            dt_fetch = _time.perf_counter() - t_fetch
             metrics.inc("moex_prefetch_failures")
-            print(f"  [MOEX] префетч {ticker}: {e}", flush=True)
+            print(f"  [MOEX] префетч {ticker}: {e} (за {dt_fetch:.1f}с)", flush=True)
             runlog.event("moex_prefetch_error", ticker=ticker, error=str(e))
         fetched_prev = True
 
@@ -467,12 +512,15 @@ def run_produce_phase(messages, no_fetch=False, force=False):
     текст и каждое вложение — независимые проходы, слияние на коммите.
     force=True — не смотреть на processed_msg_ids/deferred_msg_ids: точечный перепрогон,
     чтобы увидеть в журнале, что сейчас решает модель (обычно в паре с --dry-run)."""
+    print(f"\n{'='*60}", flush=True)
+    print(f"=== ФАЗА ПРОИЗВОДСТВА: старт ===", flush=True)
+    print(f"{'='*60}", flush=True)
     backend = (f"OmniRouter {config.OMNI_MODEL}" if config.TEXT_BACKEND == "omni"
                else f"LM Studio {config.MODEL_PRIMARY}")
     print(f"\n=== ПРОИЗВОДСТВО: {len(messages)} сообщений, активных агентов={config.MAX_AGENTS} "
           f"(нитей в пуле втрое больше: LM-вейтеры не считаются), текст→{backend}, "
           f"зрение→LM Studio (сериализовано, одна модель {config.MODEL_PRIMARY}), MOEX→"
-          f"{'выключен (--no-fetch)' if no_fetch else 'префетч'} ===", flush=True)
+          f"{'выключен (--no-fetch)' if no_fetch else 'префетч'} ===\n", flush=True)
     todo = []
     for msg in messages:
         if not force and (working.is_processed(msg["id"]) or working.is_deferred(msg["id"])):
@@ -519,26 +567,53 @@ def run_produce_phase(messages, no_fetch=False, force=False):
     # трек 1 — в этой нити: выдаём текстовые задачи и задачи разбора вложений
     with metrics.span("produce"):
         for idx, msg in enumerate(todo, 1):
+            print(f"\n>>> Сообщение {idx}/{len(todo)}: msg_id={msg['id']} ({len(msg.get('attachments') or [])} вложений) <<<", flush=True)
             # чем именно кормим модель: полный текст сообщения в журнал (без обрезки).
             # Без него вопрос «почему агент решил именно так» неразрешим ретроспективно
             runlog.event("message_start", idx=idx, total=len(todo), msg_id=msg["id"],
                          date=msg.get("date"), source=msg.get("source"),
                          n_attachments=len(msg.get("attachments") or []), text=msg["text"])
             if msg["text"].strip():
+                print(f"      → текст в agent_q", flush=True)
                 agent_q.put({"kind": "text", "msg": msg})
             for att in msg.get("attachments", []):
+                att_name = att[0] if isinstance(att, tuple) else os.path.basename(att)
+                print(f"      → вложение {att_name} в attach_q", flush=True)
                 attach_q.put((msg, att))
+        print(f"\n      [produce] все задачи выданы: {len(todo)} сообщений, {sum(len(m.get('attachments') or []) for m in todo)} вложений → attach_q", flush=True)
         attach_q.put(_STOP)                 # трек 1 закончил выдачу вложений
 
-        attach_thread.join()                # attach_worker эмитирует _STOP в agent_q
-        for t in agent_threads:
-            t.join()                        # агенты отрабатывают все задачи до _STOP
+        import time as _time
+        t_join = _time.perf_counter()
+        print(f"      [produce] → attach_thread.join() ...", flush=True)
+        attach_thread.join()
+        dt_join = _time.perf_counter() - t_join
+        print(f"      [produce] ← attach_thread.join() готов за {dt_join:.1f}с", flush=True)
+        
+        t_join = _time.perf_counter()
+        print(f"      [produce] → agent_threads.join() ({len(agent_threads)} нитей) ...", flush=True)
+        for i, t in enumerate(agent_threads):
+            t_join_one = _time.perf_counter()
+            t.join()
+            dt_join_one = _time.perf_counter() - t_join_one
+            print(f"      [produce] ← agent_thread[{i}] ({t.name}) join за {dt_join_one:.1f}с", flush=True)
+        dt_join = _time.perf_counter() - t_join
+        print(f"      [produce] ← все agent_threads.join() готовы за {dt_join:.1f}с", flush=True)
+        
         if moex_thread:
             ticker_q.put(_STOP)             # после барьера агентов тикеров больше не будет
+            t_join = _time.perf_counter()
+            print(f"      [produce] → moex_thread.join() ...", flush=True)
             moex_thread.join()
+            dt_join = _time.perf_counter() - t_join
+            print(f"      [produce] ← moex_thread.join() готов за {dt_join:.1f}с", flush=True)
 
     metrics.inc("messages_done", state.done)
     runlog.event("produce_done", done=state.done, fail=state.fail, todo=len(todo))
+    print(f"\n{'='*60}", flush=True)
+    print(f"=== ФАЗА ПРОИЗВОДСТВА: завершена ===", flush=True)
+    print(f"=== сообщений={state.done} ошибок={state.fail} ===", flush=True)
+    print(f"{'='*60}\n", flush=True)
     print(f"ПРОИЗВОДСТВО готово: сообщений={state.done} ошибок={state.fail}", flush=True)
 
 
@@ -719,13 +794,24 @@ def run_final_phase():
     1) таргеты QUIK (из прогретого кэша цен), 2) HTML купонов, 3) интересные бонды,
     4) список акций к продаже (пробитые красные стопы из шага 1),
     5) ISIN интересных облигаций в interesting_bonds.md (резолв через MOEX, дописать новые)."""
-    print("\n=== ФИНАЛ: таргеты / купоны / бонды / продажа / ISIN ===", flush=True)
+    print(f"\n{'='*60}", flush=True)
+    print(f"=== ФАЗА ФИНАЛА: старт ===", flush=True)
+    print(f"{'='*60}", flush=True)
+    print("\n=== ФИНАЛ: таргеты / купоны / бонды / продажа / ISIN ===\n", flush=True)
     with metrics.span("final"):
+        print(f"\n--- Шаг 1/5: таргеты QUIK ---", flush=True)
         sell = run_targets_stage()          # 1) + сбор пробитых стопов
+        print(f"\n--- Шаг 2/5: HTML купонов ---", flush=True)
         _render_coupon_html()               # 2) HTML купонов
+        print(f"\n--- Шаг 3/5: интересные бонды ---", flush=True)
         _interesting_bonds_report()         # 3) интересные бонды
+        print(f"\n--- Шаг 4/5: список к продаже ---", flush=True)
         _sell_report(sell)                   # 4) список к продаже
+        print(f"\n--- Шаг 5/5: ISIN → interesting_bonds.md ---", flush=True)
         _interesting_bonds_isin()            # 5) ISIN → interesting_bonds.md (новые)
+    print(f"\n{'='*60}", flush=True)
+    print(f"=== ФАЗА ФИНАЛА: завершена ===", flush=True)
+    print(f"{'='*60}\n", flush=True)
 
 
 def _interesting_bonds_isin():

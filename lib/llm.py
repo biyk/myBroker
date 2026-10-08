@@ -25,6 +25,7 @@ from . import config, metrics
 # фолбэк (llm_chat вызывается из text_chat при падении OmniRouter). Одна нить
 # внутри LM в любой момент времени — свопов моделей и HTTP 500 от конкуренции нет.
 _lm_lock = threading.Lock()
+_lm_lock_holder = threading.local()  # для отладки: кто держит лок
 
 # Хуки вокруг блокирующего ожидания _lm_lock: воркер-нить освобождает слот
 # активного агента пока ждёт LM и забирает обратно после. Ставит stages.
@@ -53,18 +54,30 @@ def llm_chat(content, max_tokens=2000, temperature=0.1, model=None):
     content — str или list (мультимодально: текст + image_url).
     Вызовы сериализуются глобальным локом: параллельного удара по LM нет.
     Если лок занят — освобождаем слот активного агента (хук `before`), ждём,
-    забираем слот обратно (хук `after`). Иначе MAX_AGENTS съелся бы ожиданием."""
+    забираем слот обратно (хук `after`).n    Fast path: лок свободен — работаем не отпуская слот активного агента."""
+    t0 = time.perf_counter()
+    thread_name = threading.current_thread().name
     # Fast path: лок свободен — работаем не отпуская слот активного агента.
     if _lm_lock.acquire(blocking=False):
+        _lm_lock_holder.thread = thread_name
+        _lm_lock_holder.t0 = t0
         try:
             return _llm_chat_locked(content, max_tokens=max_tokens, temperature=temperature, model=model)
         finally:
+            dt = time.perf_counter() - t0
+            print(f"      [llm] ← {thread_name} освободил лок (держал {dt:.1f}с)", flush=True)
             _lm_lock.release()
     # Slow path: LM занята — отдаём рабочий слот, встаём в очередь.
+    print(f"      [llm] {thread_name} ждёт _lm_lock (занят {_lm_lock_holder.thread if hasattr(_lm_lock_holder, 'thread') else '?'}) ...", flush=True)
     if _before_lm_wait is not None:
         _before_lm_wait()
     try:
+        t_wait = time.perf_counter()
         with _lm_lock:
+            dt_wait = time.perf_counter() - t_wait
+            print(f"      [llm] {thread_name} получил лок после ожидания {dt_wait:.1f}с", flush=True)
+            _lm_lock_holder.thread = thread_name
+            _lm_lock_holder.t0 = time.perf_counter()
             return _llm_chat_locked(content, max_tokens=max_tokens, temperature=temperature, model=model)
     finally:
         if _after_lm_wait is not None:
@@ -87,6 +100,7 @@ def _llm_chat_locked(content, max_tokens, temperature, model=None):
     last_err = None
     metrics.inc("lm_calls_attempted")
     total = max(1, config.LM_ATTEMPTS)
+    thread_name = threading.current_thread().name
     # Одна модель, N попыток с растущей паузой (LM Studio перегружает модель после
     # большого vision-payload — ранний ретрай приходит в тот же 500).
     for attempt in range(total):
@@ -97,25 +111,36 @@ def _llm_chat_locked(content, max_tokens, temperature, model=None):
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        t_req = time.perf_counter()
+        print(f"      [llm] → {thread_name} попытка {attempt+1}/{total} ({model}) ...", flush=True)
         try:
             r = requests.post(config.LM_URL, json=payload,
                               timeout=(config.LM_CONNECT_TIMEOUT, config.LM_READ_TIMEOUT))
+            dt = time.perf_counter() - t_req
             if r.status_code != 200:
                 # тело ответа говорит полезнее кода: ООМ/перезагрузка модели/битый payload
-                raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+                err_msg = f"HTTP {r.status_code}: {r.text[:300]}"
+                print(f"      [llm] ✗ {thread_name} попытка {attempt+1} за {dt:.1f}с: {err_msg}", flush=True)
+                raise RuntimeError(err_msg)
             out = _choice_message(r.json())
             if out.strip():
                 metrics.inc("lm_calls_ok")
+                print(f"      [llm] ✓ {thread_name} попытка {attempt+1} за {dt:.1f}с: {len(out)} зн.", flush=True)
                 return out
             last_err = "empty response"
+            print(f"      [llm] ✗ {thread_name} попытка {attempt+1} за {dt:.1f}с: пустой ответ", flush=True)
         except Exception as e:
+            dt = time.perf_counter() - t_req
             last_err = f"{type(e).__name__}: {e}"
+            print(f"      [llm] ✗ {thread_name} попытка {attempt+1} за {dt:.1f}с: {last_err}", flush=True)
         metrics.inc("lm_errors")
         # после большого вижен-payload LM Studio часто перезагружает модель: секунды,
         # а не доли — без паузы все попытки приходят в один и тот же 500. После
         # последней попытки не спим — сразу выходим из цикла и поднимаем исключение.
         if attempt + 1 < total:
-            time.sleep(_lm_pause(last_err, attempt))
+            pause = _lm_pause(last_err, attempt)
+            print(f"      [llm] {thread_name} пауза {pause:.0f}с перед попыткой {attempt+2}", flush=True)
+            time.sleep(pause)
     raise RuntimeError(f"LM Studio недоступен: {last_err}")
 
 

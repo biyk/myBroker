@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import os
+import time
 import requests
 
 from . import config, llm, metrics
@@ -82,12 +83,14 @@ def _image_b64(path):
 def parse_attachment(path, caption=""):
     """Локальный файл (.pdf/.jpg/.png) -> текст для агента. Повтор — из кэша без LM.
     PDF с внятным текстовым слоем вообще не трогает LM Studio."""
+    t0 = time.perf_counter()
     cache_path = os.path.join(config.ATTACHMENTS_DIR, os.path.basename(path) + ".json")
     if os.path.exists(cache_path):
         try:
             with open(cache_path, encoding="utf-8") as f:
                 desc = json.load(f)["description"]
             metrics.inc("attachment_cache_hits")
+            print(f"      [attach] кэш {os.path.basename(path)} ({len(desc)} зн.) за {time.perf_counter()-t0:.1f}с", flush=True)
             return desc
         except Exception:
             pass
@@ -128,8 +131,13 @@ def parse_attachment(path, caption=""):
               "стоп-лоссы, проценты доходности и названия облигаций/ОФЗ с ISIN. "
               "Если подпись к файлу: " + (caption or "(нет)"))
     metrics.inc("attachment_parses")
+    print(f"      [attach] → LM vision {os.path.basename(path)} ({len(parts)} частей) ...", flush=True)
+    t1 = time.perf_counter()
     desc = llm.llm_chat([{"type": "text", "text": prompt}] + parts, max_tokens=2000)
+    dt = time.perf_counter() - t1
+    print(f"      [attach] ← LM vision {os.path.basename(path)}: {len(desc)} зн. за {dt:.1f}с", flush=True)
     _save_cache(cache_path, path, desc, kind)
+    print(f"      [attach] ✓ {os.path.basename(path)} всего за {time.perf_counter()-t0:.1f}с", flush=True)
     return desc
 
 
