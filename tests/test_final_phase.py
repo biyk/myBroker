@@ -14,21 +14,35 @@ import os
 import shutil
 import sys
 import tempfile
+from datetime import date, timedelta
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from lib import bond_coupons, config, coupon_chart, metrics, stages, working  # noqa: E402
+from lib import (bond_coupons, config, coupon_chart, interesting_bonds,  # noqa: E402
+                 metrics, stages, working)
 
 tmp = tempfile.mkdtemp(prefix="final_test_")
 config.WORKING_FILE = os.path.join(tmp, "working.json")
 config.LOCK_FILE = os.path.join(tmp, "working.json.lock")
 config.METRICS_FILE = os.path.join(tmp, "metrics.json")
+# 🔴 БОЕВЫЕ ФАЙЛЫ НЕ ТРОГАЕМ: шаг «ISIN → interesting_bonds.md» пишет в tracked
+# interesting_bonds.md и в служебную память temp/interesting_bonds_*.txt — без
+# подмены офлайн-тест грязнит репозиторий и портит память о ручных правках
+interesting_bonds.MD_FILE = os.path.join(tmp, "interesting_bonds.md")
+interesting_bonds.SKIPPED_FILE = os.path.join(tmp, "skipped.md")
+interesting_bonds.IGNORED_FILE = os.path.join(tmp, "ignored.txt")
+interesting_bonds.LASTWRITTEN_FILE = os.path.join(tmp, "last.txt")
 metrics._counters.clear()
 
 FAILS = []
+
+# Даты купонов берутся ОТ СЕГОДНЯ: с захардкоженной «2026-10-01» тест протухал
+# молча — стоило календарю перейти через неё, как «ближайшая выплата» становилась
+# следующей по периоду датой, и офлайн-сьют краснел по причине, не связанной с кодом.
+NEXT_COUPON = (date.today() + timedelta(days=30)).isoformat()
 
 
 def check(name, cond, detail=""):
@@ -62,7 +76,7 @@ stages.run_targets_stage = fake_targets
 
 chart_path = os.path.join(tmp, "coupons_chart.html")
 coupon_chart.collect_payments = lambda months=12: (
-    [{"date": "2026-10-01", "name": "ОФЗ 26212", "isin": "RU000A",
+    [{"date": NEXT_COUPON, "name": "ОФЗ 26212", "isin": "RU000A",
       "amount": 50.0, "kind": "купон"}], [])
 coupon_chart.write_html = lambda events, months, out_path=None: open(
     chart_path, "w", encoding="utf-8").close() or chart_path
@@ -73,7 +87,7 @@ bond_coupons.load_coupon_cache = lambda: {}
 bond_coupons.save_coupon_cache = lambda cache: None
 bond_coupons.fetch_bond_coupon = lambda secid, cache: {
     "SECID": "SU26212", "SHORTNAME": "ОФЗ 26212", "ISIN": "RU000A",
-    "COUPONVALUE": 30.0, "NEXTCOUPON": "2026-10-01", "COUPONPERIOD": 182,
+    "COUPONVALUE": 30.0, "NEXTCOUPON": NEXT_COUPON, "COUPONPERIOD": 182,
     "MATDATE": "2039-05-11", "FACEVALUE": 1000.0}
 
 # ── прогон финала, перехват stdout ───────────────────────────────────────────
@@ -92,7 +106,7 @@ check("продажный список содержит Газпром (проб
 check("секция Интересные бонды", "Интересные бонды" in out)
 check("бонг обогащён SECID из MOEX", "SU26212" in out, out)
 check("бонг обогащён ISIN из MOEX", "RU000A" in out)
-check("ближайшая выплата посчитана", "2026-10-01" in out)
+check("ближайшая выплата посчитана", NEXT_COUPON in out, out)
 check("HTML купонов записан функцией coupon_chart", os.path.exists(chart_path))
 
 shutil.rmtree(tmp, ignore_errors=True)

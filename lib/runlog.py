@@ -26,6 +26,7 @@ import json
 import os
 import sys
 import threading
+import time
 import traceback
 from datetime import datetime
 
@@ -41,30 +42,80 @@ _started_at = None
 _active = False        # журнал поднят (finish() опускает), чтобы start() был перезапускаем
 _used = set()          # стебли, уже занятые в этом процессе (защита от повторного имени)
 
+# Момент последней «жизни» прогона: любой print через tee или любое событие. Ватчдог
+# по нему отличает «молчит, потому что думает в LM» от «молчит, потому что встал»
+# (замер 09.10: три часа тишины при живом LM Studio и нулях сокетах у процесса).
+_last_activity = None
+
+
+def note_activity():
+    global _last_activity
+    _last_activity = time.monotonic()
+
+
+def idle_seconds():
+    """Сколько секунд с последней строки в журнале/консоли. None — если журнал ещё
+    не поднимался (тогда ватчдогу не на что опираться)."""
+    if _last_activity is None:
+        return None
+    return time.monotonic() - _last_activity
+
 
 class _Tee:
-    """Пишет в консоль И в файл прогона. print() из разных нитей не должен
-    перемешиваться посреди строки — поэтому запись под общим локом."""
+    """Пишет в консоль И в файл прогона, ПО ОДНОЙ ЦЕЛОЙ СТРОКЕ за захват лока.
+
+    Почему одного лока на write() мало: `print(x, flush=True)` состоит из ДВУХ вызовов
+    write() — самого текста и перевода строки. Нить А пишет текст без «\n», между её
+    записями вклинивается нить Б с целой строкой, и в журнале склейка
+    (замер 09.10, logs/run_20261009_145506.log:33):
+        [attach_worker] attach получил задачу после ожидания 0.0с      [produce] → attach_thread.join() ...
+    а перевод строки нити А падает отдельной пустой строкой — читать такую разбивку
+    по этапам невозможно, а именно она и нужна при разборе зависаний.
+    Лечим стрим-буфером: наружу отдаём только набранные до «\n» куски; незаконченный
+    хвост допечатывает flush() (print(flush=True) зовёт его ПОСЛЕ перевода
+    строки, print(end='') — сразу).
+
+    🔴 Буфер обязан быть у каждой нити свой (threading.local), а не один на всех: общий хвост
+    без перевода строки (нить А ещё не дописала) склеивается с целой строкой нити Б
+    ровно в том же месте, что и лечим. Ловит тест 10 в tests/test_runlog.py."""
 
     def __init__(self, stream, fh):
         self._stream = stream
         self._fh = fh
+        self._tloc = threading.local()
+
+    def _emit(self, data):
+        """Только под `_lock`: один вызов — один цельный фрагмент в обе цели."""
+        try:
+            self._stream.write(data)
+        except Exception:
+            pass
+        if self._fh is not None and not self._fh.closed:
+            try:
+                self._fh.write(data)
+            except Exception:
+                pass
 
     def write(self, data):
-        with _lock:
-            try:
-                n = self._stream.write(data)
-            except Exception:
-                n = len(data)
-            if self._fh is not None and not self._fh.closed:
-                try:
-                    self._fh.write(data)
-                except Exception:
-                    pass
-        return n
+        if not data:
+            return 0
+        note_activity()
+        buf = getattr(self._tloc, "buf", "") + data
+        cut = buf.rfind("\n") + 1        # всё, что кончилось переводом строки
+        if cut:
+            with _lock:
+                self._emit(buf[:cut])
+            self._tloc.buf = buf[cut:]   # хвост принадлежит только этой нити
+        else:
+            self._tloc.buf = buf
+        return len(data)
 
     def flush(self):
+        rest = getattr(self._tloc, "buf", "")
         with _lock:
+            if rest:
+                self._emit(rest)
+                self._tloc.buf = ""
             for s in (self._stream, self._fh):
                 try:
                     if s is not None and not getattr(s, "closed", False):
@@ -209,6 +260,7 @@ def event(_kind, /, live=None, **fields):
     Поле с тем же именем `kind` тип события не перетирает — уезжает в parse_kind."""
     if "kind" in fields:
         fields["parse_kind"] = fields.pop("kind")
+    note_activity()
     if _jsonl is None or _jsonl.closed:
         if live and config.LOG_LIVE_PRINT:
             print(live, flush=True)
@@ -240,8 +292,12 @@ def _live_line(kind, fields):
     for k in ("outcome", "backend", "winner", "source", "count", "multi", "verified",
               "n_signals", "n_bonds", "defer_reason", "error", "note", "stage", "ticker"):
         if fields.get(k) not in (None, "", [], {}):
-            v = fields[k]
-            parts.append(f"{k}={v if not isinstance(v, str) or len(v) < 120 else v[:117] + '...'}")
+            # 🔴 БЕЗ ОБРЕЗКИ (правило AGENTS.md «НИЧЕГО НЕ ОБРЕЗАТЬ»): здесь сидело
+            # `v[:117] + '...'` для стринтов длиннее 120 знаков, и в консоли причина отказа
+            # обрывалась на середине (замер 13.10, logs/run_20261013_162933:
+            # «[raw] error=… Read timed ou...»). JSONL и так лежит целиком, но смотреть
+            # прогон человек должен на то же самое, что видит модель.
+            parts.append(f"{k}={fields[k]}")
     return "      " + " ".join(str(p) for p in parts)
 
 
@@ -285,6 +341,13 @@ def finish(status="ok", **fields):
     _stem остаётся живым, чтобы log_path()/jsonl_path() печатались и после закрытия."""
     global _out, _jsonl, _console, _console_err, _active
     with _lock:
+        # недпечатанный хвост tee-нитей не должен потеряться при закрытии журнала
+        for tee in (sys.stdout, sys.stderr):
+            if isinstance(tee, _Tee):
+                try:
+                    tee.flush()
+                except Exception:
+                    pass
         if _jsonl is not None and not _jsonl.closed:
             dur = None
             if _started_at:

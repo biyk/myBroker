@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import config, laya, llm, metrics, runlog
@@ -95,42 +96,70 @@ def _is_omni():
     return config.TEXT_BACKEND == "omni" and bool(config.OMNI_KEY)
 
 
-def _backend_sig():
+def _backend_sig(degraded=False):
     """Подпись текстового бэкенда для кэша: сменили модель/бэкенд — старые ответы
     не переиспользуются, иначе новый анализатор нельзя ни протестировать, ни прогреть.
     Скобок/слешей в имени быть не должно: id вида 'auto/tools' без санитайзера
-    превращался в путь temp/agent_raw/..._omni_auto/tools_*.json (несуществующая папка)."""
+    превращался в путь temp/agent_raw/..._omni_auto/tools_*.json (несуществующая папка).
+    🔴 `degraded` — ответ снят ЛОКАЛЬНОЙ моделью, потому что роутер был мёртв. Без
+    метки всё разваливалось в тихую порчу кэша (замер 13.10): подпись строится из config,
+    а не из фактически ответившего сервера, поэтому галлюцинация qwen3.6 ложилась в файл
+    с именем «omni_auto-tools» и после починки роутера переиспользовалась как его
+    вердикт — то есть перепрогон ничего не перепрогонял, а AGENTS.md советует сверять по
+    нему бэкенд. Теперь healthy-прогон никогда не читает lmfb-файл."""
     sig = f"omni:{config.OMNI_MODEL}" if _is_omni() else f"lm:{config.MODEL_PRIMARY}"
+    if degraded:
+        sig += "|lmfb"
     return re.sub(r"[^0-9A-Za-z._-]", "_", sig)
 
 
-def _judge_sig():
+def _text_degraded():
+    """Прогноз перед вызовом: при живом TEXT_BACKEND=omni и открытом автомате ответ
+    гарантированно снимет локальная модель (т.е. кэш надо искать/писать отдельно)."""
+    return _is_omni() and llm.omni_dead()
+
+
+def _answer_degraded():
+    """Постфактум: кем РЕАЛЬНО был снят последний текстовый ответ этой нити."""
+    if llm.last_text_backend() is None:
+        return _text_degraded()          # вызова ещё не было — берём прогноз
+    return llm.text_was_local_fallback()
+
+
+def _judge_sig(degraded=False):
     """Подпись судьи — отдельная: у него своя модель и свой режим размышления.
     Без неё вердикты, снятые с другим флагом thinking, притворялись бы свежими
     и переживали перезапуск с новым судьёй."""
     model = (config.OMNI_JUDGE_MODEL or config.OMNI_MODEL) if _is_omni() else config.MODEL_PRIMARY
     think = "nothink" if config.JUDGE_DISABLE_THINKING else "think"
-    return f"{_backend_sig()}_judge-{re.sub(r'[^0-9A-Za-z._-]', '_', model)}_{think}"
+    return f"{_backend_sig(degraded)}_judge-{re.sub(r'[^0-9A-Za-z._-]', '_', model)}_{think}"
 
 
-def _raw_cache_path(msg_id, message_text, attachment_text):
+def _raw_cache_path(msg_id, message_text, attachment_text, degraded=False):
     # в хеш входит промпт: поменяли формулировку — старый ответ не должен делать вид, что он свежий
-    h = hashlib.sha1((EXTRACT_PROMPT + "\n" + _backend_sig() + "\n" + message_text + "\n"
+    h = hashlib.sha1((EXTRACT_PROMPT + "\n" + _backend_sig(degraded) + "\n" + message_text + "\n"
                       + attachment_text).encode("utf-8")).hexdigest()[:12]
-    return os.path.join(config.AGENT_RAW_DIR, f"{msg_id}_{_backend_sig()}_{h}.json")
+    return os.path.join(config.AGENT_RAW_DIR, f"{msg_id}_{_backend_sig(degraded)}_{h}.json")
 
 
 def extract_signals(msg_id, message_text, attachment_text=""):
     """Агент-извлекатель с кэшем. Возвращает {'signals': [...], 'bonds': [...]}.
-    Ветка старого JSON-агента: живёт она или кэш — видно в журнале (event agent_json)."""
-    cache = _raw_cache_path(msg_id, message_text, attachment_text)
+    Ветка старого JSON-агента: живёт она или кэш — видно в журнале (event agent_json).
+    🔴 Кэш раздельный по ФАКТИЧЕСКОМУ бэкенду: ответ локальной модели, снятый пока
+    роутер был мёртв, не имеет права притворяться вердиктом OmniRouter (галлюцинации
+    переживают починку — см. _backend_sig)."""
+    degraded = _text_degraded()
+    cache = _raw_cache_path(msg_id, message_text, attachment_text, degraded=degraded)
     if os.path.exists(cache):
         try:
             with open(cache, encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data.get("signals"), list) and isinstance(data.get("bonds"), list):
                 metrics.inc("agent_raw_cache_hits")
-                runlog.event("agent_json", source="cache", backend=_backend_sig(),
+                if degraded:
+                    metrics.inc("agent_raw_cache_hits_degraded")
+                runlog.event("agent_json", source="cache", backend=_backend_sig(degraded),
+                             degraded=degraded,
                              cache=os.path.basename(cache),
                              n_signals=len(data["signals"]), n_bonds=len(data["bonds"]),
                              extraction=data)
@@ -145,18 +174,53 @@ def extract_signals(msg_id, message_text, attachment_text=""):
     )
     last_err = None
     raw = None
+    # 🔴 ТОЙ ЖЕ ПРИРОДЫ ДЫРА, ЧТО И У СУДЬИ (замер 13.10, logs/run_20261013_162933:
+    # одна фаза жевала 668с): MAX_LM_ATTEMPTS — потолок ПОПЫТОК, а не времени, поэтому
+    # без бюджета сообщение теоретически стоит attempts × (OMNI_READ_TIMEOUT × удары +
+    # LM_TOTAL_BUDGET) и держит рабочий слот. Laya/гонка ограничены RACE_TIMEOUT, а этот
+    # старый путь не был ограничен ничем.
+    t_agent = time.perf_counter()
+    tries = 0                       # попыток РЕАЛЬНО сделано (бюджет может оборвать раньше)
     with metrics.span("agent_extract"):
         for attempt in range(config.MAX_LM_ATTEMPTS):
+            left = (config.AGENT_BUDGET_SEC - (time.perf_counter() - t_agent)
+                    if config.AGENT_BUDGET_SEC and config.AGENT_BUDGET_SEC > 0 else None)
+            if left is not None and left <= 0:
+                last_err = (f"бюджет извлечения AGENT_BUDGET_SEC={config.AGENT_BUDGET_SEC}с "
+                            f"исчерпан (попыток потрачено {attempt}/"
+                            f"{config.MAX_LM_ATTEMPTS})")
+                metrics.inc("agent_budget_exhausted")
+                print(f"    [агент] ⏳ {last_err}", flush=True)
+                runlog.event("agent_budget", attempts=attempt,
+                             budget_sec=config.AGENT_BUDGET_SEC,
+                             elapsed_sec=round(time.perf_counter() - t_agent, 1),
+                             note="настенный бюджет извлечения исчерпан, попытки прекращены")
+                break
+            tries += 1
             try:
-                raw = llm.text_chat(content, max_tokens=2000)
+                raw = llm.text_chat(content, max_tokens=2000, budget_sec=left)
                 data = llm.extract_json(raw)
                 if not isinstance(data.get("signals"), list) or not isinstance(data.get("bonds"), list):
                     raise ValueError("схема JSON неполная")
-                _write_json(cache, data)      # кэш — не причина терять хороший ответ
-                runlog.raw(_backend_sig(), msg_id, raw, parsed_ok=True, stage="agent_json",
-                           attempt=attempt + 1, model=config.OMNI_MODEL if _is_omni() else config.MODEL_PRIMARY)
-                runlog.event("agent_json", source="live", backend=_backend_sig(),
-                             cache=os.path.basename(cache), attempt=attempt + 1,
+                # кэш пишем по ФАКТИЧЕСКИ ответившему бэкенду: прогноз мог разойтись с
+                # реальностью (роутер умер посреди вызова или, наоборот, ожил)
+                used_degraded = _answer_degraded()
+                cache_w = (cache if used_degraded == degraded else
+                           _raw_cache_path(msg_id, message_text, attachment_text,
+                                           degraded=used_degraded))
+                if used_degraded:
+                    metrics.inc("agent_answers_from_local_model")
+                    print(f"    [кэш] ⚠ msg={msg_id}: текст снят ЛОКАЛЬНОЙ моделью "
+                          f"(роутер мёртв) — вердикт помечен lmfb, после починки "
+                          f"роутера его надо перепрогнать", flush=True)
+                _write_json(cache_w, data)      # кэш — не причина терять хороший ответ
+                runlog.raw(_backend_sig(used_degraded), msg_id, raw, parsed_ok=True,
+                           stage="agent_json", attempt=attempt + 1,
+                           model=config.OMNI_MODEL if (_is_omni() and not used_degraded)
+                           else config.MODEL_PRIMARY)
+                runlog.event("agent_json", source="live", backend=_backend_sig(used_degraded),
+                             degraded=used_degraded, actual_backend=llm.last_text_backend(),
+                             cache=os.path.basename(cache_w), attempt=attempt + 1,
                              n_signals=len(data["signals"]), n_bonds=len(data["bonds"]),
                              extraction=data)
                 return data
@@ -166,16 +230,20 @@ def extract_signals(msg_id, message_text, attachment_text=""):
                            stage="agent_json", attempt=attempt + 1,
                            error=f"{type(e).__name__}: {e}")
     runlog.event("agent_json_failed", backend=_backend_sig(),
-                 attempts=config.MAX_LM_ATTEMPTS, error=str(last_err))
-    raise RuntimeError(f"агент не дал валидный JSON за {config.MAX_LM_ATTEMPTS} попыток: {last_err}")
+                 attempts=config.MAX_LM_ATTEMPTS, attempts_used=tries,
+                 budget_sec=config.AGENT_BUDGET_SEC,
+                 elapsed_sec=round(time.perf_counter() - t_agent, 1),
+                 error=str(last_err))
+    raise RuntimeError(f"агент не дал валидный JSON за {tries}/{config.MAX_LM_ATTEMPTS} "
+                      f"попыток: {last_err}")
 
 
-def _judge_cache_path(message_text, attachment_text, extraction):
-    h = hashlib.sha1((JUDGE_PROMPT + "\n" + _judge_sig() + "\n" + message_text + "\n"
+def _judge_cache_path(message_text, attachment_text, extraction, degraded=False):
+    h = hashlib.sha1((JUDGE_PROMPT + "\n" + _judge_sig(degraded) + "\n" + message_text + "\n"
                       + attachment_text + "\n"
-                      + json.dumps(extraction, ensure_ascii=False, sort_keys=True)
-                      ).encode("utf-8")).hexdigest()[:12]
-    return os.path.join(config.AGENT_RAW_DIR, f"judge_{_judge_sig()}_{h}.json")
+                      + json.dumps(extraction, ensure_ascii=False, sort_keys=True))
+                      .encode("utf-8")).hexdigest()[:12]
+    return os.path.join(config.AGENT_RAW_DIR, f"judge_{_judge_sig(degraded)}_{h}.json")
 
 
 def _entry_key(item):
@@ -229,8 +297,11 @@ def judge_extraction(message_text, attachment_text, extraction):
     """Судья — последняя инстанция. Возвращает (verified: bool, final_extraction: dict,
     problems: list). final_extraction — ответ агента, если судья не нашёл ни одной
     правки, и corrected судьи, если нашёл (проверка размышлением, не по формальному
-    verified)."""
-    cache = _judge_cache_path(message_text, attachment_text, extraction)
+    verified).
+    🔴 Как и агент, судья кэширует раздельно по ФАКТИЧЕСКОМУ бэкенду: вердикт локальной
+    модели (галлюцинации на тексте) не переживает починку роутера под видом omni-вердикта."""
+    degraded = _text_degraded()
+    cache = _judge_cache_path(message_text, attachment_text, extraction, degraded=degraded)
     if os.path.exists(cache):
         try:
             with open(cache, encoding="utf-8") as f:
@@ -241,8 +312,10 @@ def judge_extraction(message_text, attachment_text, extraction):
                 if not verified and not problems:
                     verified = True      # та же норма, что и для свежего ответа судьи
                 metrics.inc("judge_cache_hits")
+                if degraded:
+                    metrics.inc("judge_cache_hits_degraded")
                 diffs = _report_judge(data.get("agent") or extraction, data["extraction"])
-                runlog.event("judge", source="cache", verified=verified,
+                runlog.event("judge", source="cache", verified=verified, degraded=degraded,
                              problems=problems, corrections=bool(diffs),
                              cache=os.path.basename(cache),
                              n_signals=len(data["extraction"].get("signals") or []),
@@ -259,19 +332,51 @@ def judge_extraction(message_text, attachment_text, extraction):
     )
     last_err = None
     raw = None
+    # 🔴 НАСТЕННЫЙ БЮДЖЕТ СУДЬИ (замер 13.10, logs/run_20261013_162933): msg 2912 висел
+    # в фазе «судья» 668с и не заканчивался. JUDGE_MAX_ATTEMPTS от этого не защищает: это
+    # потолок ПОПЫТОК, а не времени, а одна попытка = удары в OmniRouter по
+    # OMNI_READ_TIMEOUT + фолбэк на LM Studio по LM_TOTAL_BUDGET. Слот воркера всё это
+    # время занят, и при MAX_AGENTS=2 половина производства стоит. Потолок попыток
+    # остаётся потолком попыток, а время теперь ограничивает JUDGE_BUDGET_SEC.
+    t_judge = time.perf_counter()
+    tries = 0                       # сколько попыток РЕАЛЬНО сделали (бюджет может оборвать раньше)
     with metrics.span("judge"):
         for attempt in range(config.JUDGE_MAX_ATTEMPTS):
+            left = (config.JUDGE_BUDGET_SEC - (time.perf_counter() - t_judge)
+                    if config.JUDGE_BUDGET_SEC and config.JUDGE_BUDGET_SEC > 0 else None)
+            if left is not None and left <= 0:
+                last_err = (f"бюджет судьи JUDGE_BUDGET_SEC={config.JUDGE_BUDGET_SEC}с "
+                            f"исчерпан (попыток потрачено {attempt}/"
+                            f"{config.JUDGE_MAX_ATTEMPTS})")
+                metrics.inc("judge_budget_exhausted")
+                print(f"    [судья] ⏳ {last_err} — вердикт снимается как «не проверено», "
+                      "в TARGETS такое не уходит", flush=True)
+                runlog.event("judge_budget", attempts=attempt,
+                             budget_sec=config.JUDGE_BUDGET_SEC,
+                             elapsed_sec=round(time.perf_counter() - t_judge, 1),
+                             note="настенный бюджет судьи исчерпан, попытки прекращены")
+                break
+            tries += 1
             try:
                 # судья — дешёвый быстрый режим по умолчанию (auto/tools, thinking выключен):
                 # он проверяет формат и числа, а не рассуждает. Флаг и модель — из config,
                 # меняются в .env без правки кода
                 raw = llm.text_chat(content, max_tokens=config.JUDGE_MAX_TOKENS,
                                     model=config.OMNI_JUDGE_MODEL or None,
-                                    disable_thinking=config.JUDGE_DISABLE_THINKING)
+                                    disable_thinking=config.JUDGE_DISABLE_THINKING,
+                                    budget_sec=left)
                 data = llm.extract_json(raw)
-                runlog.raw(_judge_sig(), None, raw, parsed_ok=True, stage="judge",
+                # вердикт пишем в кэш ТОГО бэкенда, который реально ответил
+                used_degraded = _answer_degraded()
+                cache_w = (cache if used_degraded == degraded else
+                           _judge_cache_path(message_text, attachment_text, extraction,
+                                            degraded=used_degraded))
+                if used_degraded:
+                    metrics.inc("judge_verdicts_from_local_model")
+                runlog.raw(_judge_sig(used_degraded), None, raw, parsed_ok=True, stage="judge",
                            attempt=attempt + 1,
-                           model=config.OMNI_JUDGE_MODEL if _is_omni() else config.MODEL_PRIMARY)
+                           model=config.OMNI_JUDGE_MODEL
+                           if (_is_omni() and not used_degraded) else config.MODEL_PRIMARY)
                 # §3.1: знаменатель отношения правок. Считаем только ЖИВОЙ вердикт — ветка
                 # с кэша выходит выше по циклу и не плодит повтор; judge_failures (вердикта
                 # нет) сюда не попадает. числитель judge_corrections_applied — тоже только
@@ -287,8 +392,9 @@ def judge_extraction(message_text, attachment_text, extraction):
                     metrics.inc("judge_inconsistent_accepted")
                     verified = True
                 if not has_fix:
-                    _write_cache(cache, verified, extraction, problems, agent_out=extraction)
+                    _write_cache(cache_w, verified, extraction, problems, agent_out=extraction)
                     runlog.event("judge", source="live", verified=verified, problems=problems,
+                                 degraded=used_degraded, actual_backend=llm.last_text_backend(),
                                  corrections=False, attempt=attempt + 1,
                                  n_signals=len(extraction.get("signals") or []),
                                  n_bonds=len(extraction.get("bonds") or []), final=extraction)
@@ -302,33 +408,41 @@ def judge_extraction(message_text, attachment_text, extraction):
                 if merged == extraction:
                     # модели часто пересказывают ответ агента целиком в corrected без
                     # изменений: это не правка, не надо плодить метрику и лишнюю копию
-                    _write_cache(cache, verified, extraction, problems, agent_out=extraction)
+                    _write_cache(cache_w, verified, extraction, problems, agent_out=extraction)
                     runlog.event("judge", source="live", verified=verified, problems=problems,
-                                 corrections=False, restated=True, attempt=attempt + 1,
-                                 final=extraction)
+                                 degraded=used_degraded, corrections=False, restated=True,
+                                 attempt=attempt + 1, final=extraction)
                     return verified, extraction, problems
                 metrics.inc("judge_corrections_applied")
                 if verified:
                     metrics.inc("judge_verified_but_corrected")
                 diffs = _report_judge(extraction, merged)
                 # данные — итог судьи, поэтому проверено: верно; его problems видны рядом
-                _write_cache(cache, True, merged, problems, agent_out=extraction)
+                _write_cache(cache_w, True, merged, problems, agent_out=extraction)
                 runlog.event("judge", source="live", verified=True, problems=problems,
-                             corrections=True, attempt=attempt + 1, diffs=diffs,
+                             degraded=used_degraded, corrections=True, attempt=attempt + 1,
+                             diffs=diffs,
                              n_signals=len(merged.get("signals") or []),
                              n_bonds=len(merged.get("bonds") or []),
                              agent=extraction, final=merged)
                 return True, merged, problems
             except Exception as e:
                 last_err = e
-                runlog.raw(_judge_sig(), None, raw, parsed_ok=False, stage="judge",
+                runlog.raw(_judge_sig(degraded), None, raw, parsed_ok=False, stage="judge",
                            attempt=attempt + 1, error=f"{type(e).__name__}: {e}")
     # судья не смог дать валидный ответ — не блокируем пайплайн, фиксируем как непроверенный
     metrics.inc("judge_failures")
-    print(f"    [судья] исчерпал {config.JUDGE_MAX_ATTEMPTS} попыток ({last_err}), "
-          f"помечаю verified=false", flush=True)
-    runlog.event("judge_failed", attempts=config.JUDGE_MAX_ATTEMPTS, verified=False,
-                 error=str(last_err), agent=extraction)
+    # «исчерпал N попыток» было бы неправдой, когда цикл оборвал бюджет: важно различать
+    # «потолок попыток» и «кончилось время» — чинят они разные вещи.
+    why = ("настенный бюджет" if "бюджет" in str(last_err or "")
+           else f"потолок попыток {config.JUDGE_MAX_ATTEMPTS}")
+    print(f"    [судья] {tries}/{config.JUDGE_MAX_ATTEMPTS} попыток, причина остановки: "
+          f"{why} ({last_err}), помечаю verified=false", flush=True)
+    runlog.event("judge_failed", attempts=config.JUDGE_MAX_ATTEMPTS,
+                 attempts_used=tries, stop_reason=why, verified=False,
+                 degraded=degraded, error=str(last_err),
+                 budget_sec=config.JUDGE_BUDGET_SEC,
+                 elapsed_sec=round(time.perf_counter() - t_judge, 1), agent=extraction)
     return False, extraction, [f"судья не дал валидный JSON: {last_err}"]
 
 
@@ -686,6 +800,11 @@ def _race_call(backend, content):
     if config.RACE_MODEL_OMNI and config.RACE_MODEL_OMNI not in combos:
         combos.insert(0, config.RACE_MODEL_OMNI)
     last_err = None
+    # 🔴 НА ПРОБАЦИИ ОДНО КОМБО (замер 13.10): автомат истёк, и первый же удар — проба
+    # оживления. omni_chat уже берёт на неё короткий OMNI_PROBE_TIMEOUT и одну попытку,
+    # но цикл по RACE_OMNI_COMBOS превращал это снова в 3 × 25с мёртвого ожидания.
+    if llm.omni_breaker_state()["fail_streak"] > 0:
+        combos = combos[:1]
     for combo in combos:
         try:
             return llm.omni_chat(content, model=combo,
@@ -697,6 +816,49 @@ def _race_call(backend, content):
     raise last_err if last_err else RuntimeError("omni race: нет комбо")
 
 
+def _single_leg_call(backend, content, omni_skipped):
+    """Одна нога — вызывает её напрямую, в этой же нити и БЕЗ бюджета гонки.
+
+    🔴 ЗАЧЕМ (замер 13.10, logs/run_20261013_150150): при открытом автомате омни-нога
+    снята, и единственная LM-нога висит в очереди на глобальный `_lm_lock`, который
+    держат чужие текстовые фолбэки по 100–190с. `RACE_TIMEOUT=240` считается ОТ СТАРТА
+    гонки, то есть INCLUDING ожидание лока, — нога гарантированно не успевала, фиксировался
+    `race_no_answer`, и вызывающий шёл на ЗАПАСНОЙ путь (старый JSON-агент), то есть
+    ВТОРУЮ такую же очередь в LM: msg=2908 протаймаутился, а запасной агент ждал 474.9с.
+    Плюс брошенная нить гонки не разблокируется (`Future.cancel()` не рвёт уже идущий
+    HTTP-запрос) и всё равно выстригает лок у того, кто ждал её результата.
+    Вызов напрямую: свои потолки у LM уже есть (`LM_TOTAL_BUDGET`, `LM_QUEUE_TIMEOUT`),
+    двойная работа не заводится, метрика и события остаются те же."""
+    mid = runlog.get_ctx().get("msg_id")
+    model = config.RACE_MODEL_LM if backend == "lm" else config.RACE_MODEL_OMNI
+    runlog.vprint(f"      [{mid}] гонка: одна нога {backend!r} — вызов напрямую, без "
+                  f"бюджета гонки (очередь на _lm_lock в него не входит)")
+    try:
+        raw = _race_call(backend, content)
+    except Exception as e:
+        metrics.inc("race_backend_errors")
+        runlog.raw(backend, None, None, parsed_ok=False, stage="race",
+                   error=f"{type(e).__name__}: {e}")
+        runlog.event("race_no_answer", backends=[backend], single_leg=True)
+        return None, None
+    parsed = parse_race_answer(raw)
+    runlog.raw(backend, None, raw, parsed_ok=parsed is not None, stage="race", model=model)
+    runlog.event("race_parse", backend=backend, ok=parsed is not None, parsed=parsed,
+                 single_leg=True)
+    if parsed is None:
+        runlog.event("race_no_answer", backends=[backend], single_leg=True)
+        return None, None
+    metrics.inc("race_win_" + ("lm36" if backend == "lm" else "omni"))
+    runlog.event("race_winner", backend=backend, model=model, loser_backends=[],
+                 single_leg=True, parsed=parsed)
+    if omni_skipped and backend == "lm":
+        # 🔴 ОТСУТСТВУЮЩАЯ НОГА = ДЕГРАДАЦИЯ, а не равноценная замена (см. комментарий
+        # в конце extract_one): отметку ставит нить воркера, thread-local не перетекает.
+        llm.note_local_fallback()
+        metrics.inc("race_answered_only_by_local_model")
+    return parsed, backend
+
+
 def extract_one(message_text, prompt=None):
     """Гонка извлечения ОДНОЙ бумаги текстом: параллельно qwen3.6 и Omni, первый
     валидный по формату ответ побеждает, проигравший отменяется.
@@ -706,6 +868,7 @@ def extract_one(message_text, prompt=None):
         if "{message}" in (prompt or "") else \
         f"СООБЩЕНИЕ:\n{message_text}\n\n{prompt or EXTRACT_PROMPT_VARIANTS['default']}"
     forced = config.RACE_BACKEND
+    omni_skipped = False
     if forced in ("lm", "omni"):
         backends = [forced]
     else:
@@ -714,9 +877,22 @@ def extract_one(message_text, prompt=None):
         # (форсированный RACE_BACKEND не фильтруем: калибровка/отладка зовёт бэкенд напрямую)
         if "omni" in backends and not (config.TEXT_BACKEND == "omni" and config.OMNI_KEY):
             backends.remove("omni")
+        # 🔴 ПРИ ОТКРЫТОМ АВТОМАТЕ ОМНИ-НОГА НЕ НУЖНА ВОВСЕ: omni_chat бросит мгновенно,
+        # но нить поднялась бы зря, в журнале было бы «гонка: нити [lm, omni]» (неправда),
+        # а метрика race_backend_errors росла бы от заведомо мёртвой ноги.
+        if "omni" in backends and llm.omni_dead():
+            backends.remove("omni")
+            omni_skipped = True
+            metrics.inc("race_omni_leg_skipped")
+            runlog.vprint(f"      [{runlog.get_ctx().get('msg_id')}] гонка: омни-нога пропущена "
+                          f"(автомат открыт, роутер мёртв) — работает только LM")
     if not backends:
         backends = ["lm"]
     metrics.inc("race_runs")
+    # 🔴 ОДНА НОГА — ЭТО НЕ ГОНКА: сравнивать не с чем, а бюджет гонки начал бы
+    # отсчитывать время, пока нога стоит в очереди за `_lm_lock` (см. `_single_leg_call`).
+    if len(backends) == 1:
+        return _single_leg_call(backends[0], content, omni_skipped)
     runlog.vprint(f"      [{runlog.get_ctx().get('msg_id')}] гонка: нити {backends}")
     ex = ThreadPoolExecutor(max_workers=len(backends), thread_name_prefix="race")
     futs = {ex.submit(_race_call, b, content): b for b in backends}
@@ -755,6 +931,13 @@ def extract_one(message_text, prompt=None):
         ex.shutdown(wait=False, cancel_futures=True)
     if winner is None:
         runlog.event("race_no_answer", backends=list(backends))
+    elif omni_skipped and winner[1] == "lm":
+        # 🔴 ОТСУТСТВУЮЩАЯ НОГА = ДЕГРАДАЦИЯ, а не равноценная замена: при живом роутере
+        # за формат отвечала бы и Omni, а здесь единственный ответ сняла LM-модель, которая
+        # на тексте галлюцинирует. Отметка ставится явно, потому что удар был в нити
+        # гонки, а решение о коммите — в нити воркера (thread-local не перетекает).
+        llm.note_local_fallback()
+        metrics.inc("race_answered_only_by_local_model")
     return winner if winner else (None, None)
 
 
@@ -786,11 +969,21 @@ def extract_bonds(message_text):
     # строго под зрение; Omni лёг → `text_chat` сам упадёт на LM (штатный фолбэк).
     bmodel = config.OMNI_MODEL if (config.TEXT_BACKEND == "omni" and config.OMNI_KEY) else config.MODEL_PRIMARY
     try:
+        # 🔴 НАСТЕННЫЙ БЮДЖЕТ (замер 13.10, logs/run_20261013_162933): при мёртвом роутере
+        # этот удар падал на LM Studio и брал там весь LM_TOTAL_BUDGET=900с на список
+        # названий, то есть облигации вставали в глобальный `_lm_lock` перед фото.
         raw = llm.text_chat(BONDS_PROMPT.format(message=message_text),
-                            max_tokens=config.RACE_MAX_TOKENS, temperature=0.0)
+                            max_tokens=config.RACE_MAX_TOKENS, temperature=0.0,
+                            budget_sec=(config.BONDS_BUDGET_SEC
+                                        if config.BONDS_BUDGET_SEC else None))
         runlog.raw("text", None, raw, parsed_ok=True, stage="bonds", model=bmodel)
     except Exception as e:
         metrics.inc("bond_extract_errors")
+        if "бюджет" in str(e):
+            # «бэкенд молчит» и «время фазы вышло» — РАЗНЫЕ причины, и лечатся по-разному
+            metrics.inc("bond_budget_aborts")
+            runlog.event("bonds_budget", budget_sec=config.BONDS_BUDGET_SEC,
+                         n_isin_regex=len(bonds), error=str(e))
         print(f"    [bonds] быстрый вызов не удался: {type(e).__name__}: {e}", flush=True)
         runlog.event("bonds_error", error=f"{type(e).__name__}: {e}",
                      n_isin_regex=len(bonds))

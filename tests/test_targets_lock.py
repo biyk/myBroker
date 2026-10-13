@@ -125,16 +125,22 @@ def race(no_lock, ticker):
         text = open(os.path.join(WORK, f"{ticker}-{name}.out"),
                     encoding="utf-8", errors="replace").read()
         if p.returncode != 0:
+            # без обрезки: доказательство именно в трейсбеке упавшего писателя, а старые
+            # первые 700 знаков оставляли его за кадром
             say(f"      ✗ процесс {name} завершился с кодом {p.returncode}: "
-                f"{text.strip()[:700]}")
+                f"{text.strip()}")
         if "PermissionError" in text or "Traceback" in text:
-            CRASH[ticker].append(f"{name}: {text.strip()[:300]}")
+            CRASH[ticker].append(f"{name}: {text.strip()}")
         if name == "R":
             say(f"      читатель: {text.strip()}")
             try:
                 READER_INFO[ticker] = json.loads(text.strip().splitlines()[-1])
             except Exception:
                 READER_INFO[ticker] = {}
+        else:
+            # писатель обязан показывать себя ВСЕГДА, а не только когда упал: уровни
+            # теряются и при коде 0 (дождался читателя / не дождился и вышел ни с чем)
+            say(f"      писатель {name}: {text.strip()}")
     want = {f"race{base}-{i}" for base in (1000, 2000) for i in range(WRITERS)}
     have = {p["auto"] for p in targets.levels(ticker)}
     return want, have, dt, bool(stuck)
@@ -369,7 +375,9 @@ with working.Locked(timeout=10):
 # ------------------------------------------------------------------ итог
 say("\n--- метрики замка ---")
 for name in ("lock_acquires", "lock_waits", "lock_stale_cleaned", "lock_own_pid_reclaimed",
-             "lock_abandoned_reclaimed", "lock_unreadable_wait", "lock_thread_timeouts"):
+             "lock_abandoned_reclaimed", "lock_unreadable_wait", "lock_thread_timeouts",
+             "target_replace_retries", "target_replace_retries_exhausted",
+             "target_read_retries", "target_read_retries_exhausted"):
     say(f"  {name}: {metrics.get(name, 0)}")
 shutil.rmtree(WORK, ignore_errors=True)
 say(f"\nвременный каталог удалён: {WORK}")

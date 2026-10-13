@@ -1,7 +1,7 @@
 """Регресс: MAX_AGENTS = активные воркеры, а не ждущие LM Studio.
 
 Сценарий:
-  * LM Studio «занята» на 300 мс каждый вызов (заглушка _llm_chat_locked),
+  * LM Studio «занята» на 300 мс каждый вызов (заглушка `_lm_request` — одного HTTP-удара),
   * 2 активных слота (config.MAX_AGENTS = 2), пул 6 нитей,
   * 6 задач, каждая вызывает llm_chat (т.е. идёт по блокирующему пути _lm_lock),
   * если LM-вейтеры съедают слот — прогон встанет, и за 2 секунды 6 задач
@@ -12,7 +12,15 @@
   1) fast path (лок свободен) не дёргает hooks → worker slot не мигрирует,
   2) slow path (лок занят) освобождает слот перед блокировкой,
   3) прогон с 6 задачами и MAX_AGENTS=2 даёт finished=6 и «одновременно
-     активных» не больше 2.
+     активных» не больше 2,
+  4) 🔴 ПАУЗА РЕТРАЯ НЕ ДЕРЖИТ ЛОК (замер 13.10, logs/run_20261013_170545):
+     раньше 20-40с сна между попытками горели внутри `_lm_lock`, и зрение стояло
+     в очереди за нитью, которая просто спала.
+
+🔴 ЗАГЛУШКА СТОИТ НА `_lm_request`, а НЕ на `_llm_chat_locked` (замер 13.10, та же
+правка): лок теперь берётся НА ОДНУ ПОПЫТКУ внутри `_llm_chat_locked`, поэтому
+подмена всей серии попыток обходила бы и лок, и хуки слотов — тест проверял бы
+сам себя, а не производство.
 """
 import os
 import sys
@@ -44,8 +52,8 @@ llm.set_lm_wait_hooks(
     after=lambda: hook_log.append("after"),
 )
 
-_orig_locked = llm._llm_chat_locked
-llm._llm_chat_locked = lambda *a, **kw: "ok"
+_orig_request = llm._lm_request
+llm._lm_request = lambda *a, **kw: ("ok", {})
 
 try:
     # лок свободен → acquire(blocking=False) сработает, хуки не вызываются
@@ -85,7 +93,7 @@ try:
           str(hook_log))
 finally:
     blocker_release.set()
-    llm._llm_chat_locked = _orig_locked
+    llm._lm_request = _orig_request
     llm.set_lm_wait_hooks(None, None)
 
 
@@ -95,20 +103,24 @@ calls = {"in_flight": 0, "peak": 0}
 calls_lock = threading.Lock()
 
 
-def _fake_locked(content, max_tokens, temperature, model=None):
+def _fake_request(*args, **kwargs):
+    # 🔴 СИГНАТУРА НЕ ВАЖНА (замер 13.10): тест проверяет очередь на `_lm_lock` и выдачу
+    # слотов, а не аргументы. Жёсткий список параметров молча падал `TypeError` на
+    # первом же новом аргументе реального вызова — регресс слотов краснел из-за чужой
+    # сигнатуры, а не из-за поломки. Возврат — кортеж (текст, usage), как у `_lm_request`.
     with calls_lock:
         calls["in_flight"] += 1
         if calls["in_flight"] > calls["peak"]:
             calls["peak"] = calls["in_flight"]
     try:
         time.sleep(0.3)
-        return "ok"
+        return "ok", {}
     finally:
         with calls_lock:
             calls["in_flight"] -= 1
 
 
-llm._llm_chat_locked = _fake_locked
+llm._lm_request = _fake_request
 
 # Имитируем agent-worker, который «работает» через llm_chat (Omni падает → фолбэк).
 config.MAX_AGENTS = 2
@@ -154,8 +166,101 @@ check("полное время < 3с (прогон не встал)", dt < 3.0, 
 
 # cleanup hooks
 llm.set_lm_wait_hooks(None, None)
-llm._llm_chat_locked = _orig_locked
+llm._lm_request = _orig_request
 stages._work_slots = None
+
+
+# ── 4. ПАУЗА МЕЖДУ ПОПЫТКАМИ НЕ ДЕРЖИТ ГЛОБАЛЬНЫЙ ЛОК ─────────────────────────
+# Одна нить получает ошибку на первой попытке и спит `LM_RETRY_PAUSE` перед второй.
+# В это время лок ОБЯЗАН быть свободен: иначе зрение и чужие текстовые ноги стоят за
+# нитью, которая ничего не делает (замер 13.10: «держит 92.4с» при попытках по 1.4с).
+print("\n=== 4. пауза ретрая проходит с выпущенным _lm_lock ===")
+real_retry_pause = config.LM_RETRY_PAUSE
+real_reload_pause = config.LM_RELOAD_PAUSE
+real_attempts = config.LM_ATTEMPTS
+config.LM_RETRY_PAUSE = 1.0
+config.LM_RELOAD_PAUSE = 1.0
+config.LM_ATTEMPTS = 2
+
+state = {"n": 0}
+
+
+def _fail_then_ok(payload, deadline=None, thread_name=""):
+    state["n"] += 1
+    if state["n"] == 1:
+        # слово «synthetic» НЕ попадает в reloadish-регулярку `_lm_pause` → пауза короткая
+        raise RuntimeError("synthetic failure")
+    return "ok", {}
+
+
+llm._lm_request = _fail_then_ok
+free_during_pause = {"n": 0}
+stop_polling = threading.Event()
+
+
+def _poll_lock():
+    """Колотимся в лок неблокирующе: если он освободился на время чужой паузы — мы это
+    увидим по успешному acquire (само немедленно отпускаем, работу не ведём).
+    Считаем ТОЛЬКО окно `state["n"] == 1` — ровно одна попытка уже сгорела, а второй ещё
+    нет, значит нить прямо сейчас спит паузу (иначе засчитался бы свободный лок и после
+    завершения вызова, когда проверять уже нечего)."""
+    while not stop_polling.is_set():
+        if state["n"] == 1 and llm._lm_lock.acquire(blocking=False):
+            llm._lm_lock.release()
+            free_during_pause["n"] += 1
+        time.sleep(0.02)
+
+
+poller = threading.Thread(target=_poll_lock, daemon=True)
+poller.start()
+try:
+    got = llm.llm_chat("тело")
+finally:
+    stop_polling.set()
+    poller.join(2.0)
+
+check("после неудачной попытки вызов всё равно вернулся успешным", got == "ok", repr(got))
+check("ударов в LM было ровно два (первый упал, второй ответил)", state["n"] == 2, str(state["n"]))
+check("ПОКА НИТЬ СПАЛА ПАУЗУ РЕТРАЯ, ЛОК БЫЛ СВОБОДЕН (иное = зрение встаёт в очередь "
+      "за сном)", free_during_pause["n"] > 0, str(free_during_pause))
+
+llm._lm_request = _orig_request
+config.LM_RETRY_PAUSE = real_retry_pause
+config.LM_RELOAD_PAUSE = real_reload_pause
+config.LM_ATTEMPTS = real_attempts
+
+
+# ── 5. 🔴 СМЕНА МОДЕЛИ НА LM STUDIO ВИДНА И СЧИТАЕТСЯ ─────────────────
+# Замер 13.10 (logs/run_20261013_162933): текстовая нога гонки звала phi-3-mini,
+# а зрение/фолбэк судьи — qwen3.6; LM Studio выгружала одну и читала другую,
+# и удар прилетал в HTTP 500 «Failed to load model … peer_keepalive_timeout».
+# Лечится policy-правкой (RACE_MODEL_LM теперь по умолчанию = MODEL_PRIMARY, см.
+# config), а этот кейс держит в силе саму диагностику: одинаковая модель НЕ даёт
+# переключения, разная — даёт ровно одно. Без неё следующий «одна модель» регресс
+# опять уйдёт молча.
+print("\n=== 5. смена модели: одинаковая = ноль переключений, разная = одно ===")
+from lib import metrics  # noqa: E402
+llm._lm_request = lambda *a, **kw: ("ok", {})
+
+
+def _switches_since():
+    base = metrics.get("lm_model_switches")
+    llm._lm_last_model = None
+    return base
+
+
+base = _switches_since()
+llm.llm_chat("a", model="qwen/MODEL_X")
+llm.llm_chat("b", model="qwen/MODEL_X")          # та же модель → разворота не было
+check("две попытки на ОДНОЙ модели не поднимают lm_model_switches",
+      metrics.get("lm_model_switches") == base, str(metrics.get("lm_model_switches")))
+
+llm.llm_chat("c", model="qwen/MODEL_Y")          # другая модель → ровно одно переключение
+check("смена модели на ДРУГУЮ поднимает lm_model_switches на 1",
+      metrics.get("lm_model_switches") == base + 1, str(metrics.get("lm_model_switches")))
+
+llm._lm_request = _orig_request
+llm._lm_last_model = None
 
 print("ОШИБОК:", len(FAILS))
 sys.exit(1 if FAILS else 0)

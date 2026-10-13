@@ -11,6 +11,7 @@ import io
 import json
 import os
 import sys
+import threading
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -68,6 +69,12 @@ ev = [e for e in events if e.get("kind") == "probe_event"]
 check(len(ev) == 1, "событие записано")
 check(ev[0].get("msg_id") == 424242, "нитевой контекст подмешан в событие")
 check(ev[0].get("huge") == long, "длинное поле записано БЕЗ обрезки")
+# 🔴 КОНСОЛЬ ТАКЖЕ БЕЗ ОБРЕЗКИ (замер 13.10, logs/run_20261013_162933): в `_live_line`
+# сидело `v[:117] + '...'`, и причина отказа роутера обрывалась на середине —
+# «[raw] error=… Read timed ou...». JSONL целый, но человек смотрит на консоль.
+line = runlog._live_line("raw", {"stage": "race", "error": long})
+check(long in line and "..." not in line,
+      "строка консоли не обрезает длинные поля")
 rawev = [e for e in events if e.get("kind") == "raw"]
 check(rawev and rawev[0].get("msg_id") == 424242,
       "raw без явного msg_id не затёр контекст нити")
@@ -192,6 +199,46 @@ check(runlog.start() is None, "start() вернул None при выключен
 runlog._stem = None
 runlog._active = False
 config.LOG_ENABLED = True
+
+print("\n10) tee не склеивает строки разных нитей (разбор зависаний читается построчно)")
+# Настоящий баг из боевого журнала (logs/run_20261009_145506.log:33):
+#   [attach_worker] attach получил задачу после ожидания 0.0с      [produce] → attach_thread.join() ...
+# print(x) = ДВА write(): сам текст и перевод строки. Лок на каждый write() не спасает:
+# между ними влезает чужая целая строка. Провераем именно это — много нитей печатают
+# одновременно, и в .log каждая строка обязана лежать одна-в-одну.
+runlog.finish("before-tee-check")
+stem_t = runlog.start(context={"probe": "tee"})
+check(bool(stem_t), f"поднят журнал для tee-проверки ({stem_t})")
+NT, NR = 8, 60
+bodies = [[f"[{t:02d}] {'АБВГД' * 20} поток-{t} строка-{i:03d}" for i in range(NR)]
+          for t in range(NT)]
+
+
+def spam(t):
+    for line in bodies[t]:
+        print(line, flush=True)
+
+
+ths = [threading.Thread(target=spam, args=(t,), name=f"tee{t}") for t in range(NT)]
+for th in ths:
+    th.start()
+for th in ths:
+    th.join()
+runlog.finish("tee-check")
+tee_txt = open(os.path.join(WORK, f"{stem_t}.log"), encoding="utf-8").read().splitlines()
+tee_lines = [l for b in bodies for l in b]
+glued = [l for l in tee_txt if l.count("поток-") > 1]
+lost = [l for l in tee_lines if l not in tee_txt]
+check(not glued, f"ни одна строка не склеена с чужой (склеек: {len(glued)})")
+check(not lost, f"все {len(tee_lines)} строк дошли целиком (потерь: {len(lost)})")
+if glued:
+    print("      примеры склеек:")
+    for g in glued[:5]:
+        print("      |", g)
+if lost:
+    print("      примеры потерь:")
+    for l in lost[:5]:
+        print("      |", l)
 
 print("\n" + "=" * 70)
 if os.path.isdir(WORK):

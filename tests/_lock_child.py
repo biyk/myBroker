@@ -63,4 +63,10 @@ for i in range(count):
 print(json.dumps({"pid": os.getpid(), "base": int(base), "asked": count, "added": added,
                   "waits": metrics.get("lock_waits"), "acquires": metrics.get("lock_acquires"),
                   "stale_cleaned": metrics.get("lock_stale_cleaned"),
-                  "own_reclaimed": metrics.get("lock_own_pid_reclaimed")}))
+                  "own_reclaimed": metrics.get("lock_own_pid_reclaimed"),
+                  # Windows-коллизии с читателем: без этой строки «пропавшие уровни»
+                  # приходится угадывать — писатель-то завершился с кодом 0
+                  "replace_retries": metrics.get("target_replace_retries"),
+                  "replace_exhausted": metrics.get("target_replace_retries_exhausted"),
+                  "read_retries": metrics.get("target_read_retries"),
+                  "read_exhausted": metrics.get("target_read_retries_exhausted")}))

@@ -205,13 +205,42 @@ def main():
         metrics.inc("lm_unavailable_at_start")
 
     if config.TEXT_BACKEND == "omni" and config.OMNI_KEY:
-        ok = llm.ping_omni()
+        # 🔴 ПРОБА completion'А, НЕ /models (замер 13.10, logs/run_20261013_123750):
+        # GET /models отвечал, предпроверка печатала «OK», а каждый POST
+        # /chat/completions молчал по OMNI_READ_TIMEOUT=300с — 28 минут прогона ушли на
+        # 1 коммит из 10 сообщений. «Список моделей жив» ничего не гарантирует.
+        ok, why = llm.probe_omni_completion()
+        # Пробник мерит и СКОРОСТЬ: ответ дольше OMNI_SLOW_SEC — это не «роутер упал»,
+        # а «роутер тихоходен» (замер 13.10: пробник за секунды при боевых вызовах по
+        # 72–190с). Разводим эти два случая и в консоли, и в метриках: у них разное
+        # лечение, а в журнале они выглядят одинаково — «текст не поехал на роутер».
+        slow = bool(why) and "МЕДЛЕННЫЙ" in why
+        status = f"OK, {why}" if ok else (
+            ("МЕДЛЕННЫЙ" if slow else "НЕДОСТУПЕН") + " — текст уйдёт на LM Studio")
         print(f"OmniRouter (текст, {config.OMNI_BASE}): агент {config.OMNI_MODEL}, "
               f"судья {config.OMNI_JUDGE_MODEL} "
               f"(thinking {'выключен' if config.JUDGE_DISABLE_THINKING else 'включён'}): "
-              f"{'OK' if ok else 'НЕДОСТУПЕН — текст уйдёт на LM Studio'}", flush=True)
+              f"{status}", flush=True)
         if not ok:
             metrics.inc("omni_unavailable_at_start")
+            # Пинг уже знает, что роутер мёртв, — платить за него каждым текстовым
+            # вызовом (OMNI_READ_TIMEOUT × попытки × ноги гонки) смысла нет: открываем
+            # автомат досрочно. Через OMNI_BREAK_SEC (с эскалацией) короткая проба
+            # проверит сама.
+            extra = ""
+            if slow:
+                # Живой, но медленный — своя метрика, чтобы в `replay blame`
+                # «мёртвый роутер» не смешивался с «роутером, который думает по минуте»:
+                # лечение у них разное (первый поднимают, второго ищут по скорости).
+                metrics.inc("omni_slow_at_start")
+                extra = f" (порог медленности — {config.OMNI_SLOW_SEC}с)"
+            elif llm.ping_omni():
+                # Отдельная, самая противная сигнатура: каталог моделей отдаётся, а
+                # генерация молчит — по ней отличают «роутер упал» от «роутер жив и
+                # думает вечно».
+                metrics.inc("omni_models_ok_completion_dead")
+                extra = " (GET /models при этом отвечает — мёртв именно completion)"
+            llm.omni_break(f"pre-flight: /chat/completions «{why}»{extra}")
     else:
         print(f"Текст: LM Studio {config.MODEL_PRIMARY} (OmniRouter выключен)", flush=True)
 

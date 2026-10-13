@@ -35,7 +35,13 @@ MAX_LINES_RE = re.compile(r"local\s+MAX_LINES\s*=\s*(\d+)")
 # Правило владельца (из check_signal.py): защитный стоп = 90% цены для лонга, 110% для шорта.
 STOP_RULE = {"long": 0.9, "short": 1.1}
 # Windows: os.replace не может перезаписать файл, который в эту секунду открыт читателем
-REPLACE_TRIES = 20
+# (и `open()` на чтение падает с PermissionError, когда писатель в эту секунду подменяет
+# файл). 🔴 БЮДЖЕТ ПОВТОРА — ПО ВРЕМЕНИ, а не по числу проб (замер 13.10: офлайн-набор
+# под нагрузкой терял 15 уровней одного писателя, потому что старые 20 проб по 50мс = 1с
+# кончались раньше, чем читатель успевал закрыть ручку). Потолок заведомо меньше
+# LOCK_TIMEOUT, поэтому «дожидаться читателя» никогда не превращается в вечное удержание
+# чужого замка.
+REPLACE_BUDGET_SEC = 10.0
 REPLACE_PAUSE = 0.05
 
 AUTO_RE = re.compile(r"--\s*auto\s+sid=(\S+)")
@@ -164,14 +170,18 @@ def _path(ticker):
 def _read_text(fp):
     """Чтение с повтором. На Windows `open()` даёт PermissionError, если в эту секунду
     писатель подменяет файл через `os.replace`. Под локом такие коллизии редки, но читатель
-    приходит и из чужого процесса (`verify_targets.py`, редактор, второй прогон)."""
-    for attempt in range(REPLACE_TRIES):
+    приходит и из чужого процесса (`verify_targets.py`, редактор, второй прогон).
+    🔴 Число проб заменено бюджетом по времени (см. `REPLACE_BUDGET_SEC`)."""
+    deadline = time.time() + REPLACE_BUDGET_SEC
+    while True:
         try:
             with open(fp, encoding="utf-8", newline="") as f:
                 return f.read()
         except PermissionError:
-            if attempt + 1 == REPLACE_TRIES:
+            if time.time() >= deadline:
+                metrics.inc("target_read_retries_exhausted")
                 raise
+            metrics.inc("target_read_retries")
             time.sleep(REPLACE_PAUSE)
 
 
@@ -195,18 +205,23 @@ def _write_lines(fp, lines, eol):
 
     os.replace кратковременно повторяется: на Windows он даёт PermissionError, если в эту
     же секунду читатель (`verify_targets.py`, `levels()`, редактор) держит файл открытым.
-    Тихо сливать такую ошибку нельзя, но и валить её на первой миллисекунде незачем."""
+    Тихо сливать такую ошибку нельзя, но и валить её на первой миллисекунде незачем.
+    🔴 Повтор считается ПО ВРЕМЕНИ (`REPLACE_BUDGET_SEC`), а не числом проб: метрика
+    `target_replace_retries` показывает, сколько раз файл реально был занят читателем."""
     tmp = f"{fp}.tmp{os.getpid()}"
     with open(tmp, "w", encoding="utf-8", newline="") as f:
         f.write(eol.join(lines) + eol)
+    deadline = time.time() + REPLACE_BUDGET_SEC
     try:
-        for attempt in range(REPLACE_TRIES):
+        while True:
             try:
                 os.replace(tmp, fp)
                 return
             except PermissionError:
-                if attempt + 1 == REPLACE_TRIES:
+                if time.time() >= deadline:
+                    metrics.inc("target_replace_retries_exhausted")
                     raise
+                metrics.inc("target_replace_retries")
                 time.sleep(REPLACE_PAUSE)
     finally:
         if os.path.exists(tmp):

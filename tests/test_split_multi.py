@@ -19,13 +19,14 @@
 import io
 import os
 import sys
+import time
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from lib import agent, config, stages, working  # noqa: E402
+from lib import agent, config, metrics, stages, working  # noqa: E402
 
 fails = []
 
@@ -141,7 +142,14 @@ JUDGED, COMMITTED, DEFERRED = [], [], []
 
 def _stub_judge(seg_text, att, extraction):
     JUDGED.append(seg_text)
+    if JUDGE_SLEEP[0]:
+        # имитация дорогого куска при мёртвом роутере: очередь на `_lm_lock` стоит
+        # десятки секунд, и именно из-за этого цикл кусков становился бесконечным
+        time.sleep(JUDGE_SLEEP[0])
     return True, extraction, []
+
+
+JUDGE_SLEEP = [0.0]
 
 
 def _stub_commit(msg_id, date, final, source, verified):
@@ -223,6 +231,74 @@ check("all-parked: целое сообщение тоже припаркован
       9999 in ids, ids)
 check("all-parked: ни судьи, ни коммита", not JUDGED and not COMMITTED, (JUDGED, COMMITTED))
 check("all-parked: вернул None", out is None, out)
+
+
+# 3e) 🔴 БЮДЖЕТ ВЕТКИ ДРОБЛЕНИЯ (замер 13.10, logs/run_20261013_170545: msg 2913 с 3+
+# кусками шёл 540с+ и не заканчивался, потому что каждый кусок = своя гонка+судья+
+# коммит, а при мёртвом роутере ещё и своя очередь на глобальный `_lm_lock`).
+# MESSAGE_BUDGET_SEC=0 — старое поведение, ноль регресса: обработка идёт сколько кусков
+# есть, ничего не паркуется по времени.
+print("3e) MESSAGE_BUDGET_SEC=0 — бюджет выключен, старые границы")
+JUDGED.clear(); COMMITTED.clear(); DEFERRED.clear()
+old_msg_budget, old_seg_min = config.MESSAGE_BUDGET_SEC, config.SEGMENT_MIN_USEFUL_SEC
+config.MESSAGE_BUDGET_SEC = 0
+config.RACE_BACKEND = "lm"
+stages.agent.split_and_extract = lambda t: [
+    _seg("SBER", "$SBER 300", seg=(0, 0)),
+    _seg("LKOH", "$LKOH 8500", seg=(1, 0)),
+    _seg("GAZP", "$GAZP 130", seg=(2, 0)),
+]
+out = stages._extract_judge_commit(MSG, "три бумаги", "")
+check("бюджет выключен: все 3 куска прошли судьей", len(JUDGED) == 3, JUDGED)
+check("бюджет выключен: все 3 куска закоммичены", len(COMMITTED) == 3, COMMITTED)
+check("бюджет выключен: по времени ничего не припарковано", not DEFERRED, DEFERRED)
+
+# 3f) крошечный бюджет с первого куска: ни одного удара модели, ВСЕ делимые куски
+# припаркованы составными id и сообщение попало в список адресного перепрогона.
+print("3f) бюджет исчерпан до первого куска: паркуем всё, модель не зовём")
+JUDGED.clear(); COMMITTED.clear(); DEFERRED.clear()
+before_park = metrics.get("message_budget_parks")
+config.MESSAGE_BUDGET_SEC = 1
+config.SEGMENT_MIN_USEFUL_SEC = 60        # left всегда < 60 → с первого куска нечего начинать
+stages.agent.split_and_extract = lambda t: [
+    _seg("SBER", "$SBER 300", seg=(0, 0)),
+    _seg("LKOH", "$LKOH 8500", seg=(1, 0)),
+]
+out = stages._extract_judge_commit(MSG, "две бумаги", "")
+ids = [d[0] for d in DEFERRED]
+check("бюджет исчерпан: судью не гоняем ни разу", not JUDGED, JUDGED)
+check("бюджет исчерпан: ни одного коммита", not COMMITTED, COMMITTED)
+check("бюджет исчерпан: ОБА куска припаркованы составными id (не потеряны)",
+      "9999:0:0" in ids and "9999:1:0" in ids, ids)
+check("бюджет исчерпан: причина парковки называет бюджет, а не «несколько бумаг»",
+      all("MESSAGE_BUDGET_SEC" in (d[1] or "") for d in DEFERRED if d[0] != 9999), ids)
+check("бюджет исчерпан: msg_id добавлен в список перепрогона (после починки роутера)",
+      9999 in stages.degraded_msg_ids(), str(sorted(stages.degraded_msg_ids())))
+check("метрика message_budget_parks +1",
+      metrics.get("message_budget_parks") >= before_park + 1,
+      str(metrics.get("message_budget_parks")))
+
+# 3g) бюджет кончился ПОСРЕДИ цикла: первый кусок успел, остальные — в парковку.
+print("3g) бюджет кончился между кусками: что успело — то закоммичено")
+JUDGED.clear(); COMMITTED.clear(); DEFERRED.clear()
+config.MESSAGE_BUDGET_SEC = 1
+config.SEGMENT_MIN_USEFUL_SEC = 0.5
+JUDGE_SLEEP[0] = 0.6
+stages.agent.split_and_extract = lambda t: [
+    _seg("SBER", "$SBER 300", seg=(0, 0)),
+    _seg("LKOH", "$LKOH 8500", seg=(1, 0)),
+    _seg("GAZP", "$GAZP 130", seg=(2, 0)),
+]
+out = stages._extract_judge_commit(MSG, "три бумаги", "")
+JUDGE_SLEEP[0] = 0.0
+config.MESSAGE_BUDGET_SEC, config.SEGMENT_MIN_USEFUL_SEC = old_msg_budget, old_seg_min
+ids = [d[0] for d in DEFERRED]
+check("частичный бюджет: первый кусок обработан", len(COMMITTED) == 1, COMMITTED)
+check("частичный бюджет: остальные куски НЕ ушли в модель", len(JUDGED) == 1, JUDGED)
+check("частичный бюджет: хвост припаркован составными id",
+      "9999:1:0" in ids and "9999:2:0" in ids, ids)
+check("частичный бюджет: сигнал первого куска всё равно виден MOEX-треку",
+      out and [s["ticker"] for s in out["signals"]] == ["SBER"], out)
 
 
 # ---------------------------------------------------------------- итог
