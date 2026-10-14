@@ -48,7 +48,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)   # все пути в lib/ — абсолютные от корня проекта
 
-from lib import config, llm, metrics, prices, runlog, sources, stages  # noqa: E402
+from lib import config, llm, metrics, prices, runlog, sources, stages, working  # noqa: E402
 
 
 def _h(s):
@@ -130,6 +130,9 @@ def main():
                     help="не чистить старый price_cache/ (по умолчанию чистится)")
     ap.add_argument("--prune-cache-only", action="store_true",
                     help="только удалить устаревший кэш цен и выйти")
+    ap.add_argument("--prune-working", action="store_true",
+                    help="только срез: убрать из working.json всё, чей msg_id не входит "
+                         "в текущий вход export/ (переносит в working.archive.json) и выйти")
     ap.add_argument("--agents", type=int, default=0,
                     help="одновременно РАБОТАЮЩИХ агентов (LM-вейтеры не считаются; "
                          "нитей в пуле 3×) — переопределяет MAX_AGENTS")
@@ -180,6 +183,12 @@ def main():
     ctx = _run_context(args)
     stem = runlog.start(context=ctx)
     metrics.set_context(**ctx)
+    # 🔴 run_id для merge-политики working.commit: внутри одного запуска text/attach
+    # ноги судятся консервативно (И), между запусками свежий судья перетирает флаг —
+    # иначе judge_failed при мёртвом роутере становится пожизненным (случай FEES
+    # msg 2916 14.10). Stem журнала подходит идеально: он уникален на запуск и виден
+    # в логах рядом с каждым commit-событием.
+    working.set_run_id(stem)
     if stem:
         print(f"[LOG] журнал прогона: {runlog.log_path()}\n"
               f"      события:      {runlog.jsonl_path()}", flush=True)
@@ -268,6 +277,27 @@ def main():
         if not messages:
             print("Нет входных данных ни в export/, ни в Telegram.", flush=True)
         else:
+            # 🔴 СРЕЗ ПО ВХОДУ (выбор заказчика 13.10, «после отработки очищаем от
+            # старых данных»): из working.json уезжает всё, чей msg_id не входит в
+            # текущий вход. Старые сигналы и облигации НЕ теряются — переносятся в
+            # working.archive.json (дедуп по ключам; накапливается между запусками).
+            # Без реза финал таскал за собой 400+ устаревших записей прошлых экспорта,
+            # и TARGETS/купонки строились от накопленного мусора.
+            current_ids = {m["id"] for m in messages}
+            pinfo = working.prune_to(current_ids)
+            if pinfo["sig_arch"] or pinfo["bond_arch"]:
+                print(f"[working] срез по входу: сигналов оставлено {pinfo['sig_kept']}, "
+                      f"в архив {pinfo['sig_arch']}; облигаций оставлено {pinfo['bond_kept']}, "
+                      f"в архив {pinfo['bond_arch']}. Архив: {pinfo['archive_path']}", flush=True)
+            else:
+                print(f"[working] срез по входу: устаревших записей нет "
+                      f"(сигналов {pinfo['sig_kept']}, облигаций {pinfo['bond_kept']}).", flush=True)
+            if args.prune_working:
+                print("\n🏁 Только срез working.json. Производство и финал пропущены "
+                      "(--prune-working).", flush=True)
+                metrics.print_summary()
+                runlog.finish("prune_working")
+                return
             if args.ids:
                 want = {int(x) for x in re.split(r"[,;\s]+", args.ids) if x}
                 messages = [m for m in messages if m["id"] in want]

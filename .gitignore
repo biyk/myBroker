@@ -10,6 +10,8 @@ proxy-list.txt
 price_cache/
 working.json
 working.json.lock
+working.archive.json
+working.archive.json.tmp
 *.lock
 # Журнал снятых уровней: локальные операционные данные (как price_cache), а не код
 TARGETS/history.log
