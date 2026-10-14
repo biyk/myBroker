@@ -49,6 +49,124 @@ def _resolve_ticker(sig):
     return tickers.resolve_verbose(sig.get("name") or "", sig.get("ticker") or "")
 
 
+# 🔴 ПРОГРАММНЫЙ ГЕЙТ ПОСЛЕ СУДЬИ (замер 14.10, logs/run_20261014_155653, msg 2922 —
+# дайджест Финам «Инсайты за последние 24 часа», где ни одной торговой идеи не было):
+# модель тащила в сигналы описательные строки, а судья их пропускал. Два конкретных
+# дефекта из того журнала: 1) name=«Полюс», а в ticker модель написала GMKN — резолвер
+# доверяет ЯВНОМУ коду (resolve_verbose: «raw in INSTRUMENT_MAP» возвращается раньше,
+# чем имя успели спросить), и уровень уехал бы в чужой файл; 2) «Цена #Полюс опережает
+# индекс сектора «Материалы» на 3.6%» дала target_pct=3.6, из которого STAGE 2
+# насинтезировал таргет 1162.39 («расчёт_из_3.6%») и стоп 1009.8. Промпты агента и
+# судьи это уже запрещают, но промпт — рекомендация, а этот раздел — детерминированная
+# страховка: проверки не требуют доверия ни к одной модели. Регресс:
+# python tests/test_post_judge_gate.py
+_RESOLVE_TRUSTED = ("alias", "exact", "token")   # по fuzzy-догадке код не перетираем
+
+_PCT_DESCRIPTIVE = re.compile(
+    r"опережа|отста|индекс|сектор|волатил|дивдох|доходност|за\s+(?:день|недел|месяц|год)"
+    r"|привлекател|настроени|подорож|подешев|вырос|упал|падал", re.I)
+_PCT_FORWARD = re.compile(
+    r"потенциал|может\s+выраст|апсайд|upside|рост\s+на|ростом\s+на|цель[^%]{0,20}рост"
+    r"|\+\s*\d", re.I)
+
+
+def _recheck_ticker(sig):
+    """Имя сильнее кода: название модель цитирует из сообщения, а код нередко
+    галлюцинирует (Полюс → GMKN). Если имя уверенно резолвится в ДРУГОЙ тикер —
+    перетираем. Возвращает строку-объяснение, если поправили, иначе None."""
+    name = (sig.get("name") or "").strip()
+    given = str(sig.get("ticker") or "").strip().upper()
+    if not name or not given:
+        return None
+    resolved, reason = tickers.resolve_verbose(name, "")
+    if not resolved or reason not in _RESOLVE_TRUSTED or resolved == given:
+        return None
+    sig["ticker"] = resolved
+    return f"код '{given}' не соответствует имени «{name}» → '{resolved}' (резолвер: {reason})"
+
+
+def _has_level(value):
+    """target/stop названы источником в какой-либо форме (число или числовая строка)."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    s = str(value).strip().replace("\u00a0", "").replace(" ", "").replace(",", ".").rstrip("%")
+    try:
+        return float(s) > 0
+    except ValueError:
+        return False
+
+
+def _drop_descriptive_pct(sig, source_text):
+    """Сигнал без явного таргета и стопа, но с «голым» процентом: смотрим, что это
+    за число в источнике. Ищем вхождение «<число>%» (и кавычку цитаты из сигнала),
+    читаем окно вокруг: проценты из описательных фраз («опережает индекс», «за день
+    выросла», «доходность годовых») не апсайд — обнуляем. Число в источнике не
+    нашлось или окно неоднозначное — не трогаем (это зона ответственности судьи)."""
+    if _has_level(sig.get("target")) or _has_level(sig.get("stop")):
+        return None
+    pct = sig.get("target_pct")
+    if isinstance(pct, str):
+        # тихий перевод без _num: «нет»/пусто — не ошибка модели, а штатное «процента нет»
+        s = pct.strip().replace("\u00a0", "").replace(" ", "").replace(",", ".").rstrip("%")
+        try:
+            pct = float(s)
+        except ValueError:
+            return None
+    if not isinstance(pct, (int, float)) or isinstance(pct, bool) or not pct:
+        return None
+    windows = []
+    text = (source_text or "") + "\n" + (sig.get("quote") or "")
+    for fmt in ("%g", "%.1f", "%.2f"):
+        s = fmt % abs(pct)
+        for variant in (s, s.replace(".", ",")):
+            start = 0
+            while True:
+                i = text.find(variant + "%", start)
+                if i < 0:
+                    break
+                windows.append(text[max(0, i - 90):i + len(variant) + 40])
+                start = i + 1
+    quote = (sig.get("quote") or "").strip()
+    if quote:
+        windows.append(quote)
+    if not windows:
+        return None
+    if any(_PCT_FORWARD.search(w) for w in windows):
+        return None
+    hit = next((w for w in windows if _PCT_DESCRIPTIVE.search(w)), None)
+    if hit is None:
+        return None
+    sig["target_pct"] = None
+    return (f"target_pct={pct} — не апсайд: в источнике «{hit.strip()}» — процент обнулён, "
+            f"сигнал {sig.get('sid')} остаётся без уровней (в TARGETS не пойдёт)")
+
+
+def _post_judge_gate(msg_id, source_text, final):
+    """Обе детерминированные проверки по всем сигналам финального извлечения, каждая
+    правка — громко в консоль и в журнал. Вызывается ПОСЛЕ судьи, ДО коммита —
+    единственная точка, сходятся в ней все ветки (laya_race, split, json_agent, attach)."""
+    fixes = []
+    for sig in (final or {}).get("signals") or []:
+        if not isinstance(sig, dict):
+            continue
+        why = _recheck_ticker(sig)
+        if why:
+            metrics.inc("gate_ticker_fixed")
+            print(f"      [{msg_id}][гейт] {why}", flush=True)
+            fixes.append(why)
+        why = _drop_descriptive_pct(sig, source_text)
+        if why:
+            metrics.inc("gate_pct_dropped")
+            print(f"      [{msg_id}][гейт] {why}", flush=True)
+            fixes.append(why)
+    if fixes:
+        runlog.event("post_judge_gate", fixes=fixes, final=final)
+    return final
+
+
+
 def _num(value, what, sid):
     """Число-or-None. Модель приносит `stop: '94.8-95.6'` и `dividend: {'min': 7.9,...}`;
     STAGE 2 делал из них float(...) и падал на полуслове. Здесь мусор становится None."""
@@ -591,6 +709,8 @@ def _judge_commit_extraction(msg, seg_text, extraction, attachment_text, branch)
         dt_judge = _time.perf_counter() - t_judge
         _add_stage_sec("судья", dt_judge)
         print(f"      [judge_commit] {thread_name} ← judge_extraction готов за {dt_judge:.1f}с verified={verified}", flush=True)
+    # 🔴 детерминированная страховка после судьи (случай msg 2922 — см. _post_judge_gate)
+    final = _post_judge_gate(msg["id"], (seg_text or "") + "\n" + (attachment_text or ""), final)
     n_sig = len(final.get("signals") or [])
     n_bond = len(final.get("bonds") or [])
     _set_inflight(msg["id"], branch, "коммит в working.json")
