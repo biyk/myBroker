@@ -264,9 +264,21 @@ def _process_message(idx, total, msg):
         return "fail"
 
 
+def text_backend_label():
+    """Одна строка «где живёт текст» — её печатают pre-flight и заголовки стадий.
+    В LM-only режиме без режима размышления она неполна: именно `reasoning_effort`, а не
+    потолок токенов, решает, доживёт ли ответ до заполненных строк формата (замер 21.10
+    с потерянными ценами 560/940 — см. config.LM_REASONING_EFFORT)."""
+    if config.TEXT_BACKEND == "omni" and config.OMNI_KEY:
+        return f"OmniRouter {config.OMNI_MODEL}"
+    lm = f"LM Studio {config.MODEL_PRIMARY}"
+    if config.LM_REASONING_EFFORT:
+        lm += f", reasoning={config.LM_REASONING_EFFORT}"
+    return lm
+
+
 def run_agent_stage(messages):
-    backend = (f"OmniRouter {config.OMNI_MODEL}" if config.TEXT_BACKEND == "omni"
-               else f"LM Studio {config.MODEL_PRIMARY}")
+    backend = text_backend_label()
     print(f"\n=== STAGE 1: агенты по {len(messages)} сообщениям, "
           f"потоков={config.MAX_AGENTS}, текст→{backend}, зрение→LM Studio ===", flush=True)
     with metrics.span("stage1"):
@@ -545,12 +557,20 @@ def degraded_msg_ids():
 
 
 def report_degraded_messages():
-    """Итог производства: что перепрогонять после починки OmniRouter. Пишет
-    temp/degraded_msg_ids.json (его же может съесть ручной перепрогон --ids)."""
+    """Итог производства: что перепрогонять. Пишет temp/degraded_msg_ids.json
+    (его же может съесть ручной перепрогон --ids).
+
+    🔴 ФОРМУЛИРОВКА ЗАВИСИТ ОТ РЕЖИМА (замер 21.10): при TEXT_BACKEND=lm локальная
+    модель и есть штатный бэкенд — OmniRouter не вызывается вовсе, «чинить» нечего.
+    Там в список попадают только сообщения с припаркованными кусками (бюджет дробления
+    исчерпан), и совет «перепрогнать после починки OmniRouter» — ложь; метрика
+    messages_from_local_model врёт про деградацию. Файл и список на перепрогон — те же."""
     bad = degraded_msg_ids()
     if not bad:
         return
-    metrics.inc("messages_from_local_model", len(bad))
+    omni_mode = config.TEXT_BACKEND == "omni" and bool(config.OMNI_KEY)
+    if omni_mode:
+        metrics.inc("messages_from_local_model", len(bad))
     ids = ",".join(str(k) for k in sorted(bad, key=lambda x: str(x)))
     try:
         os.makedirs(config.TEMP_DIR, exist_ok=True)
@@ -562,9 +582,14 @@ def report_degraded_messages():
     except Exception as e:
         print(f"      [деградация] не записал {DEGRADED_FILE}: {type(e).__name__}: {e}",
               flush=True)
-    print(f"      ⚠ ЛОКАЛЬНОЙ моделью снято сообщений: {len(bad)} — перепрогнать после "
-          f"починки OmniRouter:\n          python pipeline.py --produce-only --ids {ids}",
-          flush=True)
+    if omni_mode:
+        print(f"      ⚠ ЛОКАЛЬНОЙ моделью снято сообщений: {len(bad)} — перепрогнать после "
+              f"починки OmniRouter:\n          python pipeline.py --produce-only --ids {ids}",
+              flush=True)
+    else:
+        print(f"      ⚠ Не до конца обработанных сообщений (припаркованы куски): {len(bad)} "
+              f"— допрогнать (текст и так на LM Studio, роутер не при чём):\n"
+              f"          python pipeline.py --produce-only --ids {ids}", flush=True)
     runlog.event("degraded_messages", n=len(bad), msg_ids=sorted(bad, key=lambda x: str(x)),
                  why={str(k): v for k, v in bad.items()})
 
@@ -817,8 +842,9 @@ def _extract_judge_commit(msg, message_text, attachment_text):
                     print(f"      [{msg['id']}] ⏳ бюджет дробления MESSAGE_BUDGET_SEC="
                           f"{config.MESSAGE_BUDGET_SEC}с исчерпан: осталось {left:.0f}с, "
                           f"незакрытых кусков {n_open} (кусок на локальной модели стоит "
-                          f"десятки секунд, начинать его уже нечем). Паркую, перепрогон "
-                          f"после починки роутера", flush=True)
+                          f"десятки секунд, начинать его уже нечем). Паркую, "
+                          + ("перепрогон после починки роутера" if config.TEXT_BACKEND == "omni"
+                             else "допрогон со свежим бюджетом"), flush=True)
                     metrics.inc("message_budget_parks")
                     runlog.event("message_budget", budget_sec=config.MESSAGE_BUDGET_SEC,
                                  elapsed_sec=round(time.perf_counter() - t_msg, 1),
@@ -1023,7 +1049,11 @@ def _diag_line(d):
     lm = d.get("lm_lock") or {}
     omni = d.get("omni") or {}
     inflight = d.get("inflight") or []
-    if omni.get("open"):
+    if config.TEXT_BACKEND != "omni" or not config.OMNI_KEY:
+        # В lm-режиме роутер не вызывается вовсе — печатать «Omni жив» про несуществующую
+        # зависимость (замер 21.10): оператор ищет проблему в роутере, которого нет.
+        omni_txt = "OmniRouter выключен (текст: LM Studio)"
+    elif omni.get("open"):
         omni_txt = (f"Omni мёртв: автомат открыт ещё на {omni.get('seconds_left')}с "
                     f"(отказов подряд {omni.get('fail_streak')}; {omni.get('reason')})")
     elif omni.get("fail_streak", 0):
@@ -1037,7 +1067,7 @@ def _diag_line(d):
                     f"причина: {omni.get('reason')})")
     else:
         omni_txt = "Omni жив (отказов подряд 0)"
-    if not omni.get("open"):
+    if omni_txt.startswith("Omni ") and not omni.get("open"):
         slow = omni.get("slow_streak", 0)
         if slow:
             # Замер 13.10: «Omni жив» при свободном локе LM и нуле коммитов означало, что
@@ -1129,8 +1159,7 @@ def run_produce_phase(messages, no_fetch=False, force=False):
     print(f"\n{'='*60}", flush=True)
     print(f"=== ФАЗА ПРОИЗВОДСТВА: старт ===", flush=True)
     print(f"{'='*60}", flush=True)
-    backend = (f"OmniRouter {config.OMNI_MODEL}" if config.TEXT_BACKEND == "omni"
-               else f"LM Studio {config.MODEL_PRIMARY}")
+    backend = text_backend_label()
     print(f"\n=== ПРОИЗВОДСТВО: {len(messages)} сообщений, активных агентов={config.MAX_AGENTS} "
           f"(нитей в пуле втрое больше: LM-вейтеры не считаются), текст→{backend}, "
           f"зрение→LM Studio (сериализовано, одна модель {config.MODEL_PRIMARY}), MOEX→"

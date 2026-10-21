@@ -161,6 +161,21 @@ SEGMENT_MIN_USEFUL_SEC = int(os.getenv("SEGMENT_MIN_USEFUL_SEC", "60"))
 JUDGE_CORRECTION_ALERT = float(os.getenv("JUDGE_CORRECTION_ALERT", "0.10"))
 # omni = агент/судья на OmniRouter, картинки — LM Studio;  lm = всё на LM Studio
 TEXT_BACKEND = os.getenv("TEXT_BACKEND", "omni" if OMNI_KEY else "lm")
+# 🔴 РЕЖИМ РАЗМЫШЛЕНИЯ LM Studio ДЛЯ ТЕКСТОВЫХ ВЫЗОВОВ (замер 21.10,
+# temp/probe_nothink.py + run_20261021_163553): на текстовом промпте qwen3.6 сжигает ВСЮ
+# генерацию на reasoning_content и обрывается по потолку токенов ДО заполненных строк —
+# даже при RACE_MAX_TOKENS=900 (втрое выше исторических 350) finish=length, content=0 зн.,
+# race_no_answer, а сигналы уходили в TARGETS с target=null (терялись цены 560/940).
+# Параметр `thinking` (как у OmniRouter) LM Studio игнорирует, а `reasoning_effort`
+# понимает: "none" на том же промпте даёт 5.7с / 67 токенов / finish=stop и ровно 5 строк
+# формата с target=560. Побочный эффект важен: текст перестаёт занимать `_lm_lock` на
+# 40-90с и перестаёт толкать зрение в очередь.
+# Пустая строка (или "keep") = параметр НЕ слать вовсе — старое поведение с thinking.
+# Применяется ТОЛЬКО к строковому (текстовому) контенту: мультимодальный список, то есть
+# зрение, размышление не теряет (см. llm.llm_chat).
+LM_REASONING_EFFORT = os.getenv("LM_REASONING_EFFORT", "none").strip()
+if LM_REASONING_EFFORT.lower() in ("keep", "default"):
+    LM_REASONING_EFFORT = ""
 
 # --- Гонка извлечения (кто первый валидно ответит текстом — тот и чемпион) ---
 # Бенчмарк 30.09: qwen3.6 не умеет JSON (8/10 ошибок «нет/незакрытый JSON»), но

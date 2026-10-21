@@ -4,7 +4,7 @@
 должен ни разу дёрнуть LM Studio, PDF без слоя — обязан уйти в зрение.
 llm.llm_chat подменён, поэтому тест ничего не шлёт на серверы и работает быстро.
 
-Запуск: python temp/test_pdf_text_layer.py
+Запуск: python tests/test_pdf_text_layer.py
 """
 import io
 import json
@@ -63,11 +63,25 @@ real = os.path.join(ROOT, "export", "X5_260923.pdf")
 if not os.path.exists(real):
     real = next((os.path.join(dp, f) for dp, dn, fn in os.walk(os.path.join(ROOT, "export"))
                  for f in fn if f == "X5_260923.pdf"), None)
+if not real:
+    # 🔴 FIXTURE-ЗАВИСИМОСТЬ: экспорт живёт в `export/` и периодически чистится, поэтому
+    # конкретного PDF там может не быть вовсе. Это НЕ поломка парсера: проверять на
+    # синтетике «умеет ли PyMuPDF читать реальный слой» нельзя (он сам её и рисует),
+    # поэтому отчёт — ЯВНЫЙ SKIP, а не FAIL и не молчание. Но если в export/ лежит ЛЮБОЙ
+    # другой настоящий PDF, проверка слоя работает на нём (утверждения про содержимое X5 —
+    # только на X5).
+    any_pdf = next((os.path.join(dp, f) for dp, dn, fn in os.walk(os.path.join(ROOT, "export"))
+                    for f in fn if f.lower().endswith(".pdf")), None)
+    if any_pdf:
+        print(f"  NOTE X5_260923.pdf нет, настоящий слой проверяется на {os.path.basename(any_pdf)}")
+        real = any_pdf
 if real:
+    is_x5 = os.path.basename(real) == "X5_260923.pdf"
     text, why = attachments._pdf_text_layer(real)
-    check("X5_260923.pdf читается текстовым слоем", bool(text), why)
-    check("в слое есть целевая цена 2 510", "2 510" in text)
-    check("в слое есть ISIN", "ISIN" in text)
+    check("настоящий PDF из export/ читается текстовым слоем", bool(text), why)
+    if is_x5:
+        check("в слое есть целевая цена 2 510", "2 510" in text)
+        check("в слое есть ISIN", "ISIN" in text)
     n_before = len(calls)
     desc = attachments.parse_attachment(real, "подпись")
     check("parse_attachment не тронул LM Studio", len(calls) == n_before)
@@ -76,7 +90,8 @@ if real:
     check("в кэше kind=text-layer", kind == "text-layer", str(kind))
     check("в кэш лёг полный текст, без обрезки", len(desc) > 20000, f"{len(desc)} зн.")
 else:
-    check("X5_260923.pdf найден в export/", False)
+    print("  SKIP настоящий PDF из export/ (в export/ нет ни одного .pdf — положить туда "
+          "любой брокерский PDF, чтобы проверка заговорила)")
 
 # 2. PDF без текста (пустые страницы) -> только зрение
 scan = make_pdf("scan.pdf", text=None, pages=3)

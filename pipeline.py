@@ -72,13 +72,20 @@ def _run_context(args):
         "max_agents": config.MAX_AGENTS,
         "text_backend": config.TEXT_BACKEND,
         "agent_model": config.OMNI_MODEL if config.TEXT_BACKEND == "omni" else config.MODEL_PRIMARY,
-        "judge_model": config.OMNI_JUDGE_MODEL or config.OMNI_MODEL,
+        # 🔴 СУДЬЯ ТОЖЕ ПОД ПЕРЕКЛЮЧАТЕЛЕМ: в lm-режиме вердикт снимает LM Studio
+        # (qwen3.6, reasoning=none), а не auto/tools — оставить в контексте роутеровскую
+        # модель значит потом искать в истории «кто это решил», не найдя (замер 21.10).
+        "judge_model": ((config.OMNI_JUDGE_MODEL or config.OMNI_MODEL)
+                        if config.TEXT_BACKEND == "omni" else
+                        f"{config.MODEL_PRIMARY} (reasoning={config.LM_REASONING_EFFORT or 'think'})"),
+        "lm_reasoning_effort": config.LM_REASONING_EFFORT or "(как есть)",
         "judge_thinking": "off" if config.JUDGE_DISABLE_THINKING else "on",
         "vision_model": config.MODEL_PRIMARY,
         "laya_enabled": bool(config.LAYA_ENABLED),
         "laya_model": config.LAYA_MODEL,
         "race_model_lm": config.RACE_MODEL_LM,
-        "race_model_omni": config.RACE_MODEL_OMNI,
+        "race_model_omni": (config.RACE_MODEL_OMNI if config.TEXT_BACKEND == "omni"
+                            else "(не используется: текст на LM Studio)"),
         "race_backend": config.RACE_BACKEND or "race",
         "prompt_extract": _h(_agent.EXTRACT_PROMPT),
         "prompt_race": _h(_agent.RACE_PROMPT),
@@ -251,7 +258,10 @@ def main():
                 extra = " (GET /models при этом отвечает — мёртв именно completion)"
             llm.omni_break(f"pre-flight: /chat/completions «{why}»{extra}")
     else:
-        print(f"Текст: LM Studio {config.MODEL_PRIMARY} (OmniRouter выключен)", flush=True)
+        print(f"Текст: LM Studio {config.MODEL_PRIMARY} (OmniRouter выключен)"
+              + (f", reasoning={config.LM_REASONING_EFFORT} — текст без хода мыслей, "
+                 "иначе qwen3.6 обрывается по токенам до формата (AGENTS.md 21.10)"
+                 if config.LM_REASONING_EFFORT else ", reasoning как есть"), flush=True)
 
     # Laya decision-слой: предпрогрев worker'а (первый запуск качает чекпойнт с HF,
     # дальше — секунды на загрузку весов). При недоступности laya.available()==False и

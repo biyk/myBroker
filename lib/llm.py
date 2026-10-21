@@ -421,7 +421,8 @@ def _choice_message(data):
     return msg.get("content") or msg.get("reasoning_content") or ""
 
 
-def llm_chat(content, max_tokens=2000, temperature=0.1, model=None, budget=None):
+def llm_chat(content, max_tokens=2000, temperature=0.1, model=None, budget=None,
+             reasoning_effort=None):
     """POST /v1/chat/completions на LM Studio. По умолчанию ОДНА модель
     (MODEL_PRIMARY — вижен). `model` — явный id для текстовой ноги гонки
     (RACE_MODEL_LM, напр. non-CoT phi-3): зрение не трогает, сериализация та же.
@@ -430,9 +431,15 @@ def llm_chat(content, max_tokens=2000, temperature=0.1, model=None, budget=None)
     берётся на ОДНУ ПОПЫТКУ — пауза между попытками проходит с выпущенным локом
     (см. `_lm_slot`). `budget` — НАСТЕННЫЙ бюджет вызова в секундах: если он короче
     LM_TOTAL_BUDGET, это «столько времени осталось у вызывающей фазы» (судья, гонка),
-    и держать лок дольше этого срока смысла нет."""
+    и держать лок дольше этого срока смысла нет.
+    `reasoning_effort=None` — решает по типу контента (замер 21.10): строковый промпт
+    (текст) получает config.LM_REASONING_EFFORT, потому что с thinking qwen3.6 не доживает
+    до заполненных строк формата и обрывается по токенам; мультимодальный список (зрение)
+    остаётся как было — размышление картинкам не вредит, а рычаг нужен общий."""
+    if reasoning_effort is None:
+        reasoning_effort = config.LM_REASONING_EFFORT if isinstance(content, str) else ""
     return _llm_chat_locked(content, max_tokens=max_tokens, temperature=temperature,
-                            model=model, budget=budget)
+                            model=model, budget=budget, reasoning_effort=reasoning_effort)
 
 
 class LMQueueTimeout(TimeoutError):
@@ -592,7 +599,8 @@ def _lm_request(payload, deadline=None, thread_name=""):
         return "".join(parts) or "".join(think), usage
 
 
-def _llm_chat_locked(content, max_tokens, temperature, model=None, budget=None):
+def _llm_chat_locked(content, max_tokens, temperature, model=None, budget=None,
+                     reasoning_effort=None):
     """Серия попыток LM Studio. Имя сохранено (в него смотрят тесты и журнал), но
     лок больше НЕ держится на всю серию: `_lm_slot` берётся на каждую попытку, а
     пауза ретрая спит с выпущенным локом."""
@@ -656,8 +664,16 @@ def _llm_chat_locked(content, max_tokens, temperature, model=None, budget=None):
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        # 🔴 TEXT = без размышления (см. config.LM_REASONING_EFFORT): без этой строки
+        # текстовый удар на qwen3.6 уходит в reasoning_content и обрывается по токенам
+        # до формата; с ней — 5.7с вместо 46с и чистый content.
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+            metrics.inc("lm_reasoning_effort_set")
         t_req = time.perf_counter()
         hint = f" (бюджет вызова осталось {left:.0f}с)" if deadline else ""
+        if reasoning_effort:
+            hint += f", reasoning={reasoning_effort}"
         print(f"      [llm] → {thread_name} попытка {attempt+1}/{total} ({model}) ...{hint}", flush=True)
         t_hit = t_req
         try:
@@ -869,7 +885,7 @@ def text_chat(content, max_tokens=2000, temperature=0.1, model=None, attempts=2,
               disable_thinking=None, budget_sec=None):
     """Текстовая задача (агент/судья): сначала OmniRouter, при отказе — LM Studio.
     attempts — число попыток внутри роутера; валидность JSON перепроверяет вызывающий код.
-    disable_thinking=None — как решит config.OMNI_DISABLE_THINKING; для судьи свой флаг config.JUDGE_DISABLE_THINKING (по умолчанию 1: быстрый режим, thinking отключён). У LM Studio отдельного переключателя нет.
+    disable_thinking=None — как решит config.OMNI_DISABLE_THINKING; для судьи свой флаг config.JUDGE_DISABLE_THINKING (по умолчанию 1: быстрый режим, thinking отключён). У LM Studio свой рычаг (config.LM_REASONING_EFFORT) и он применяется внутри llm_chat автоматически к ТЕКСТОВЫМ (str) промптам.
     `budget_sec` — настенный бюджет ВСЕГО вызова (роутер + фолбэк на LM): попытки внутри
     укладываются в него, а если времени не осталось, фолбэк на локальную модель НЕ
     начинается вовсе — удар в LM стоит десятки секунд, и с остатком в 3с он гарантированно

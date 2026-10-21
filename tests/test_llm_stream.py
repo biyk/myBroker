@@ -162,6 +162,47 @@ def test_reasoning_is_not_glued_to_answer():
         restore()
 
 
+def test_reasoning_effort_only_for_text():
+    """ТЕКСТУ в LM ставится reasoning_effort, ЗРЕНИЮ (список) — нет.
+
+    Замер 21.10 (temp/probe_nothink.py, run_20261021_163553): с thinking qwen3.6 на
+    текстовом промпте гонки сжигала всю генерацию на ход мыслей и обрывалась по
+    потолку токенов ДО заполненных 5 строк (finish=length, content=0 зн.) —
+    race_no_answer, а сигналы уходили в TARGETS без цены (потерянные 560/940).
+    `thinking: {"type": "disabled"}` LM Studio игнорирует (проверено тем же зондом),
+    работает именно `reasoning_effort`: 5.7с / 67 токенов / finish=stop / target=560."""
+    body = json.dumps({"choices": [{"message": {"content": "ОК"}}]}).encode()
+    restore, seen = _patch_post(lambda p: _FakeResp(body=body, ctype="application/json"))
+    old_budget = config.LM_TOTAL_BUDGET
+    old_effort = config.LM_REASONING_EFFORT
+    config.LM_TOTAL_BUDGET = 0
+    config.LM_REASONING_EFFORT = "none"
+    try:
+        def sent():
+            return seen["payloads"][-1]["json"]
+
+        llm.llm_chat("текстовый промпт")
+        check("тексту ставится reasoning_effort из config",
+              sent().get("reasoning_effort") == "none", str(sent()))
+
+        llm.llm_chat([{"type": "text", "text": "опиши картинку"}])
+        check("зрению (список) reasoning_effort НЕ навязывается",
+              "reasoning_effort" not in sent(), str(sent()))
+
+        config.LM_REASONING_EFFORT = ""
+        llm.llm_chat("текст при выключенном рычаге")
+        check("пустой рычаг = параметр не отправляется вовсе",
+              "reasoning_effort" not in sent(), str(sent()))
+
+        llm.llm_chat("текст с явным режимом", reasoning_effort="low")
+        check("явный аргумент перекрывает config",
+              sent().get("reasoning_effort") == "low", str(sent()))
+    finally:
+        config.LM_TOTAL_BUDGET = old_budget
+        config.LM_REASONING_EFFORT = old_effort
+        restore()
+
+
 # ---------------------------------------------------------------- 2. бюджет
 def test_budget_caps_one_call():
     """Медленный ответ обрывается на LM_TOTAL_BUDGET, а не держит лок вечно."""
@@ -242,6 +283,7 @@ def main():
     test_stream_assembles_answer()
     test_non_stream_server_still_works()
     test_reasoning_is_not_glued_to_answer()
+    test_reasoning_effort_only_for_text()
     test_budget_caps_one_call()
     test_lock_holder_visible_across_threads()
     test_lock_queue_is_bounded()
