@@ -87,6 +87,20 @@ def _run_context(args):
         "race_model_omni": (config.RACE_MODEL_OMNI if config.TEXT_BACKEND == "omni"
                             else "(не используется: текст на LM Studio)"),
         "race_backend": config.RACE_BACKEND or "race",
+        # 🔴 БЮДЖЕТОВ ФАЗ УЖЕ НЕТ, И ЭТО ДОЛЖНО БЫТЬ ВИДНО В ИСТОРИИ (решение владельца
+        # 22.10): без строки в контексте прогона сравнение «до/после» молчит о том, что
+        # судье и дроблению больше нечего обрывать по таймеру, и длинный прогон читается
+        # как регресс скорости, а не как снятый ограничитель.
+        "phase_budgets": (
+            "выключены (=0): LM — единственный источник рассуждений (AGENTS.md 22.10)"
+            if not (config.JUDGE_BUDGET_SEC or config.AGENT_BUDGET_SEC
+                    or config.BONDS_BUDGET_SEC or config.MESSAGE_BUDGET_SEC)
+            else ", ".join(f"{k}={getattr(config, k)}с" for k in
+                           ("JUDGE_BUDGET_SEC", "AGENT_BUDGET_SEC",
+                            "BONDS_BUDGET_SEC", "MESSAGE_BUDGET_SEC")
+                           if getattr(config, k))),
+        "process_budgets": (f"LM_TOTAL_BUDGET={config.LM_TOTAL_BUDGET}с, "
+                            f"LM_QUEUE_TIMEOUT={config.LM_QUEUE_TIMEOUT}с"),
         "prompt_extract": _h(_agent.EXTRACT_PROMPT),
         "prompt_race": _h(_agent.RACE_PROMPT),
         "prompt_judge": _h(_agent.JUDGE_PROMPT),
@@ -262,6 +276,21 @@ def main():
               + (f", reasoning={config.LM_REASONING_EFFORT} — текст без хода мыслей, "
                  "иначе qwen3.6 обрывается по токенам до формата (AGENTS.md 21.10)"
                  if config.LM_REASONING_EFFORT else ", reasoning как есть"), flush=True)
+
+    # 🔴 СНИМАЕМ ОГРАНИЧИТЕЛЬ ВРЕМЕНИ ФАЗ (решение владельца 22.10): LM Studio — единственный
+    # источник рассуждений, поэтому судья/агент/облигации/дробление по умолчанию живут без
+    # настенного бюджета. Процессная защита от ВИСЯЩЕГО сервера остаётся и печатается явно,
+    # чтобы длинный прогон не читался как «нам нечего оборвать».
+    print("Бюджеты фаз (судья/агент/облигации/дробление): "
+          + ("ВЫКЛЮЧЕНЫ (=0) — ждём модель столько, сколько она думает; вернуть числом в .env"
+             if not (config.JUDGE_BUDGET_SEC or config.AGENT_BUDGET_SEC
+                     or config.BONDS_BUDGET_SEC or config.MESSAGE_BUDGET_SEC)
+             else ", ".join(f"{k}={getattr(config, k)}с" for k in
+                            ("JUDGE_BUDGET_SEC", "AGENT_BUDGET_SEC",
+                             "BONDS_BUDGET_SEC", "MESSAGE_BUDGET_SEC")
+                            if getattr(config, k)))
+          + f" | защита процесса: LM_TOTAL_BUDGET={config.LM_TOTAL_BUDGET}с, "
+            f"LM_QUEUE_TIMEOUT={config.LM_QUEUE_TIMEOUT}с", flush=True)
 
     # Laya decision-слой: предпрогрев worker'а (первый запуск качает чекпойнт с HF,
     # дальше — секунды на загрузку весов). При недоступности laya.available()==False и

@@ -10,6 +10,12 @@
 укладываться.
 
 Тест полностью офлайновый: ни одного сетевого обращения, все серверы подменены.
+
+🔴 СОСТОЯНИЕ 22.10: владельцем выключено ВСЕ настенные бюджеты фаз (=0 по умолчанию в
+`lib/config.py` и в `.env`) — LM Studio остался единственным источником рассуждений, и
+ограничивать его по времени означает самим терять сигналы. Механика бюджетов НЕ удалена
+(она нужна, если вернётся молчащий OmniRouter), поэтому тест проверяет ОБА режима: он сам
+вешает на config нужные значения и не зависит от того, что лежит в `.env`.
     python tests/test_judge_budget.py
 """
 import json
@@ -28,6 +34,20 @@ def check(name, ok, detail=""):
     print(f"  [{'OK ' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
     if not ok:
         FAILS.append(name)
+
+
+# 🔴 ПРОДАКШН-СОСТОЯНИЕ (22.10): фазы живут без настенного бюджета. Проверка стоит здесь,
+# а не внутри секций: секции сами вешают числа на config, поэтому «выключено по умолчанию»
+# надо подтвердить ДО того, как они начнут менять конфиг.
+print("\n=== 0. production: бюджеты фаз выключены по умолчанию (=0)")
+for _k in ("JUDGE_BUDGET_SEC", "AGENT_BUDGET_SEC", "BONDS_BUDGET_SEC", "MESSAGE_BUDGET_SEC"):
+    check(f"config.{_k} == 0 (решение владельца 22.10)",
+          getattr(config, _k) == 0, f"{getattr(config, _k)!r} — вернуть числом в .env")
+# процесс-защита обязана остаться: без неё один зависший удар в LM = вечный глобальный лок
+check("LM_TOTAL_BUDGET остался включён (обрыв одного удара в LM)",
+      config.LM_TOTAL_BUDGET > 0, f"{config.LM_TOTAL_BUDGET}с")
+check("LM_QUEUE_TIMEOUT остался включён (очередь за глобальным локом)",
+      config.LM_QUEUE_TIMEOUT > 0, f"{config.LM_QUEUE_TIMEOUT}с")
 
 
 # Кэш судьи/агента — в песочницу, чтобы повторный запуск не получил hit из прошлого раза
@@ -152,7 +172,7 @@ try:
 finally:
     llm.text_chat = real_text_chat
 
-check("быстрый судья дал verified=true, хотя бюджет включён", verified is True,
+check("быстрый судья дал verified=true и с включённым бюджетом, и без него", verified is True,
       f"verified={verified} problems={problems}")
 check("его ответ — тот же dict агента (правок не было)", final == AGENT_OUT)
 
@@ -316,8 +336,8 @@ check("та же модель подряд НЕ плодит предупреж�
 check("другая модель = lm_model_switches +1", after_diff == mid + 1,
       f"{mid} -> {after_diff}")
 
-# ─────────────── 8. bond-ветка: свой бюджет, иначе список названий встаёт в лок LM перед фото
-print("\n=== 8. облигации: бюджет есть, на обрывке ISIN не теряются ===")
+# ─────────────── 8. bond-ветка: свой бюджет включается только числом, при 0 — его нет
+print("\n=== 8. облигации: бюджет по умолчанию выключен, на обрывке ISIN не теряются ===")
 real_text_chat = llm.text_chat
 seen_kw = {}
 
@@ -327,6 +347,11 @@ def spy_bonds_text_chat(content, **kw):
     raise RuntimeError("бюджет текстового вызова 120с исчерпан (zaglushka)")
 
 
+# 🔴 ЗНАЧЕНИЕ ВЕШАЕМ НА СЕБЯ, а не читаем из config: продакшн-дефолт 22.10 = 0
+# («бюджетов фаз нет»), и сравнение `budget_sec == config.BONDS_BUDGET_SEC` при 0 дало бы
+# `None == 0` → падение теста, ничего не проверяющее. Тест обязан покрыть ОБА режима.
+old_bonds_budget = config.BONDS_BUDGET_SEC
+config.BONDS_BUDGET_SEC = 120
 llm.text_chat = spy_bonds_text_chat
 before_bond = metrics.get("bond_budget_aborts")
 try:
@@ -334,7 +359,7 @@ try:
 finally:
     llm.text_chat = real_text_chat
 
-check("bond-вызов идёт со своим настенным бюджетом",
+check("bond-вызов идёт со своим настенным бюджетом, когда тот задан числом",
       seen_kw.get("budget_sec") == config.BONDS_BUDGET_SEC,
       f"{seen_kw.get('budget_sec')} против BONDS_BUDGET_SEC={config.BONDS_BUDGET_SEC}")
 check("на обрывке ISIN из regex не теряются (только названия)",
@@ -342,6 +367,33 @@ check("на обрывке ISIN из regex не теряются (только �
 check("метрика bond_budget_aborts +1: «время вышло» отличается от «бэкенд молчит»",
       metrics.get("bond_budget_aborts") == before_bond + 1,
       str(metrics.get("bond_budget_aborts")))
+
+# 🔴 режим 22.10: BONDS_BUDGET_SEC=0 → в text_chat уходит None, а не ноль (ноль означал бы
+# «время уже вышло, не начинаем»), и метрика обрыва по бюджету не растёт вовсе
+seen_kw.clear()
+
+
+def spy_bonds_no_budget(content, **kw):
+    seen_kw.update(kw)
+    raise RuntimeError("LM molchit (zaglushka)")
+
+
+config.BONDS_BUDGET_SEC = 0
+llm.text_chat = spy_bonds_no_budget
+before_bond = metrics.get("bond_budget_aborts")
+try:
+    bonds_off = agent.extract_bonds("Облигация ru001234ab56, купон 12")
+finally:
+    llm.text_chat = real_text_chat
+    config.BONDS_BUDGET_SEC = old_bonds_budget
+
+check("при BONDS_BUDGET_SEC=0 бюджет НЕ передаётся (None = ждём сколько надо)",
+      seen_kw.get("budget_sec") is None, str(seen_kw.get("budget_sec")))
+check("метрика bond_budget_aborts НЕ подросла (обрезки по времени не было)",
+      metrics.get("bond_budget_aborts") == before_bond,
+      str(metrics.get("bond_budget_aborts")))
+check("без бюджета ISIN всё равно собран",
+      [b["isin"] for b in bonds_off] == ["RU001234AB56"], str(bonds_off))
 
 config.AGENT_RAW_DIR = real_raw_dir
 for f in os.listdir(SANDBOX):
