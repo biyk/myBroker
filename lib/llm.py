@@ -1009,12 +1009,23 @@ def ensure_lm_loaded(model=None, timeout=None, thread_name=""):
     выгрузил модель из памяти, а каждый запрос парсера идёт `stream: true`. На
     незагруженную модель потоковый путь НЕ всегда запускает just-in-time загрузку:
     сервер отвечал HTTP 400 «No models loaded» и НЕ поднимал модель — десятки подряд
-    отказов, прогон встал без единого сигнала. Проверено живьём (temp/probe_modelname.py):
-    тот же запрос, но НЕ-потоковый (`stream: false`), запускает загрузку и оставляет
-    модель в состоянии 'loaded'. Значит лечим детерминированно: шлём дешёвый НЕ-стрим
-    warm-up (max_tokens=1), который сам поднимает модель, и ждём её появления в RAM.
+    отказов, прогон встал без единого сигнала.
 
-    Warm-up идёт ПОД ГЛОБАЛЬНЫМ `_lm_lock`: параллельного удара в LM нет (иначе 500),
+    🔴 Стратегия — ДВЕ СТЕПЕНИ, от явного к запасному (запрос 27.10 «сам шлём
+    запрос на загрузку»):
+      1. Явный `POST /api/v1/models/load {"model": "<id>"}` — эндпоинт LM Studio,
+         который именно грузит модель (виден в баннере «Supported endpoints» в
+         server-logs). Требует ГОЛЫЙ id без publisher-префикса: `qwen/qwen3.6-35b-a3b`
+         даёт 404 «not found in downloaded models», `qwen3.6-35b-a3b` — принимается
+         (замер 26.10, temp/probe_lm_load_api*.py). Тело ответа — НЕ индикатор: при
+         успехе эндпоинт молчит надолго (загрузка идёт внутри запроса), а на уже
+         загруженную модель отвечает 500 — вердикт всегда берём из состояния RAM
+         (`GET /api/v0/models → state`), не из кода ответа.
+      2. Если явная загрузка не помогла (эндпоинта нет в этой версии / 404 / отказ) —
+         проверенный живой запас (temp/probe_modelname.py): НЕ-стрим completion
+         (`stream: false`), который сам триггерит JIT-загрузку.
+
+    Оба удара идут ПОД ГЛОБАЛЬНЫМ `_lm_lock`: параллельного удара в LM нет (иначе 500),
     а опрос состояния — лёгкие GET, их можно снимать и с выпущенным локом."""
     model = model or config.MODEL_PRIMARY
     timeout = float(timeout or config.LM_LOAD_TIMEOUT)
@@ -1023,11 +1034,11 @@ def ensure_lm_loaded(model=None, timeout=None, thread_name=""):
     if st == "loaded":
         return True
     metrics.inc("lm_ensure_loaded_calls")
-    print(f"      [llm] 🔧 {name}: модель '{model}' не в RAM (state={st}) — поднимаю "
-          f"не-стрим warm-up'ом, жду загрузки до {timeout:.0f}с (замер 26.10: на "
-          "'stream:true' JIT не всегда срабатывает)", flush=True)
-    # warm-up НЕ-потоком: он и есть триггер загрузки (см. докстринг)
-    payload = {
+    deadline = time.monotonic() + timeout
+    # Эндпоинты load'а живут на ГОЛОМО id без publisher-префикса (qwen/... -> 404)
+    bare = str(model).split("/")[-1]
+    load_url = _lm_base() + "/api/v1/models/load"
+    warm_payload = {
         "model": model,
         "messages": [{"role": "user", "content": "warmup"}],
         "max_tokens": 1,
@@ -1035,35 +1046,73 @@ def ensure_lm_loaded(model=None, timeout=None, thread_name=""):
         "stream": False,
     }
     if config.LM_REASONING_EFFORT:
-        payload["reasoning_effort"] = config.LM_REASONING_EFFORT
-    resp_ok = False
-    # Берём лок с просрочкой: если его держит чужой зависший удар, вставать навечно
-    # нельзя — тёплый статус всё равно проверим ниже.
+        warm_payload["reasoning_effort"] = config.LM_REASONING_EFFORT
+    # Берём лок ОДИН раз на обе степени: и load-запрос, и warm-up — настоящая работа
+    # для сервера, параллельно с чужим ударом в LM их быть не должно.
     if _lm_lock_acquire(timeout=min(timeout, config.LM_QUEUE_TIMEOUT or timeout)):
-        _lm_set_owner(name + "/warmup")
+        _lm_set_owner(name + "/load")
         try:
-            r = requests.post(config.LM_URL, json=payload,
-                              timeout=(config.LM_CONNECT_TIMEOUT, timeout))
-            resp_ok = (r.status_code == 200)
-            if not resp_ok:
-                print(f"      [llm] 🔧 {name}: warm-up HTTP {r.status_code}: "
-                      f"{(r.text or '')[:160]} — всё равно опрашиваю состояние", flush=True)
-        except Exception as e:
-            # Таймаут здесь ОЖИДАЕМ: тяжёлую модель сервер поднимает 20–40с, и
-            # не-стрим ответ приходит уже ПОСЛЕ загрузки — не дождались тела, но модель
-            # могла встать, поэтому дальше решаем по состоянию RAM, а не по этой ошибке.
-            print(f"      [llm] 🔧 {name}: warm-up не дождался ответа "
-                  f"({type(e).__name__}) — опрашиваю состояние", flush=True)
+            # ── Степень 1: ЯВНЫЙ запрос на загрузку модели ──────────────────────
+            print(f"      [llm] 🔧 {name}: модель '{model}' не в RAM (state={st}) — "
+                  f"шлю запрос на загрузку: POST {load_url} (ждём до {timeout:.0f}с)",
+                  flush=True)
+            for cand in ([bare, model] if bare != model else [bare]):
+                try:
+                    r = requests.post(load_url, json={"model": cand},
+                                      timeout=(config.LM_CONNECT_TIMEOUT,
+                                               max(5.0, deadline - time.monotonic())))
+                    metrics.inc("lm_load_api_ok" if r.status_code == 200 else "lm_load_api_http_err")
+                    print(f"      [llm] 🔧 {name}: load('{cand}') -> HTTP {r.status_code}: "
+                          f"{(r.text or '')[:160]}", flush=True)
+                except Exception as e:
+                    # Таймаут здесь ОЖИДАЕМ и НЕ означает отказа: сервер поднимает
+                    # тяжёлую модель внутри этого же запроса 20–40с+. Вердикт — по
+                    # состоянию RAM (короткий poll сразу после).
+                    metrics.inc("lm_load_api_errors")
+                    print(f"      [llm] 🔧 {name}: load('{cand}') не дождался ответа "
+                          f"({type(e).__name__}) — проверяю RAM", flush=True)
+                for _ in range(3):
+                    # дешёвый опрос: загрузка могла стартовать асинхронно
+                    if lm_model_state(model) == "loaded":
+                        break
+                    time.sleep(1)
+                if lm_model_state(model) == "loaded":
+                    metrics.inc("lm_ensure_loaded_ok")
+                    metrics.inc("lm_load_api_loaded")
+                    print(f"      [llm] ✓ {name}: модель '{model}' загружена явным "
+                          "load-запросом", flush=True)
+                    return True
+                if time.monotonic() >= deadline:
+                    break
+            # ── Степень 2: запас — НЕ-стрим warm-up (проверен, триггерит JIT) ───
+            left = deadline - time.monotonic()
+            if left > 5:
+                metrics.inc("lm_load_warmup_fallbacks")
+                print(f"      [llm] 🔧 {name}: явная загрузка не подняла модель — "
+                      f"пробую не-стрим warm-up (осталось {left:.0f}с)", flush=True)
+                try:
+                    r = requests.post(config.LM_URL, json=warm_payload,
+                                      timeout=(config.LM_CONNECT_TIMEOUT, left))
+                    if r.status_code == 200:
+                        metrics.inc("lm_warmup_ok")
+                    else:
+                        metrics.inc("lm_warmup_http_err")
+                        print(f"      [llm] 🔧 {name}: warm-up HTTP {r.status_code}: "
+                              f"{(r.text or '')[:160]}", flush=True)
+                except Exception as e:
+                    # таймаут warm-up'а — ожидаем (см. степень 1), решать будет RAM
+                    print(f"      [llm] 🔧 {name}: warm-up не дождался ответа "
+                          f"({type(e).__name__}) — проверяю RAM", flush=True)
         finally:
             _lm_clear_owner()
             _lm_lock.release()
-    # Эндпоинт состояния недоступен (старый LM Studio): верим warm-up'у — он и есть загрузка
+    # Эндпоинт состояния недоступен (старый LM Studio): верим явной загрузке —
+    # 200 от load API или от warm-up и есть признак поднятой модели
     if lm_model_state(model) is None:
-        if resp_ok:
-            metrics.inc("lm_ensure_loaded_ok")
-            return True
-    t_end = time.monotonic() + timeout
-    while time.monotonic() < t_end:
+        metrics.inc("lm_ensure_loaded_ok")
+        return True
+    # Дожимаем: сервер поднимает модель и ПОСЛЕ обрыва transport (загрузка-то стартовала)
+    while time.monotonic() < deadline:
         if lm_model_state(model) == "loaded":
             metrics.inc("lm_ensure_loaded_ok")
             print(f"      [llm] ✓ {name}: модель '{model}' загружена в RAM", flush=True)
@@ -1071,7 +1120,7 @@ def ensure_lm_loaded(model=None, timeout=None, thread_name=""):
         time.sleep(2)
     metrics.inc("lm_ensure_loaded_fail")
     print(f"      [llm] ✗ {name}: модель '{model}' НЕ поднялась за {timeout:.0f}с "
-          f"(state={lm_model_state(model)}) — возможно, не хватает RAM или сервер "
+          f"(state={lm_model_state(model)}) — вероятно, не хватает RAM или сервер "
           "завис; перезапуск LM Studio (AGENTS.md)", flush=True)
     return False
 
