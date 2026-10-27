@@ -233,6 +233,19 @@ def main():
           f"{'OK, моделей=' + str(n) if n else 'НЕДОСТУПЕН — картинки и PDF без текстового слоя не распознаются'}", flush=True)
     if not n:
         metrics.inc("lm_unavailable_at_start")
+    else:
+        # 🔴 ПРОВЕРЯЕМ ЗАГРУЖЕННОСТЬ, А НЕ СПИСОК МОДЕЛЕЙ (замер 26.10,
+        # logs/run_20261026_124308): ping() считает ДОСТУПНЫЕ модели и сказал
+        # «OK, моделей=4», хотя в RAM не было ни одной — сервер отвечал, но каждый
+        # потоковый запрос падал с «No models loaded», а JIT не поднимал модель. Теперь
+        # до первого сообщения явно прогреваем RAM: ensure_lm_loaded() поднимает модель
+        # не-стрим warm-up'ом (стрим на незагруженную модель JIT не гарантирует).
+        loaded = llm.ensure_lm_loaded(config.MODEL_PRIMARY, thread_name="pre-flight")
+        if not loaded:
+            metrics.inc("lm_model_not_loaded_at_start")
+            print(f"LM Studio: ⚠ модель '{config.MODEL_PRIMARY}' НЕ удалось поднять в RAM — "
+                  "прогон будет ловить «No models loaded»; проверь, что LM Studio жив и "
+                  "хватает RAM (AGENTS.md)", flush=True)
 
     if config.TEXT_BACKEND == "omni" and config.OMNI_KEY:
         # 🔴 ПРОБА completion'А, НЕ /models (замер 13.10, logs/run_20261013_123750):
