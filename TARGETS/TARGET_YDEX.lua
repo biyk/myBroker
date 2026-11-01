@@ -16,8 +16,8 @@ local Levels = {
     -- { level = 300.0, color = RGB(0, 0, 255) },  -- без ограничений по дате
     { level = 3566.25, color = RGB(255, 0, 0), date_start = 20260803, date_end = 20270804 },
     { level = 5600, color = RGB(0, 200, 0),    date_start = 20260803, date_end = 20270804 },
-    { level = 5125.18, color = RGB(0, 200, 0), date_start = 20261017, date_end = 20271012 }, -- auto sid=2932-1
-    { level = 3156.3, color = RGB(255, 0, 0), date_start = 20261017, date_end = 20271012 }, -- auto sid=2932-1 стоп_правило_90%
+    { level = 3833.2, color = RGB(0, 200, 0), date_start = 20261029, date_end = 20261126 }, -- auto sid=2983-1
+    { level = 3127.95, color = RGB(255, 0, 0), date_start = 20261029, date_end = 20271029 }, -- auto sid=2983-2 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
