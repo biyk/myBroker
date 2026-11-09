@@ -7,11 +7,8 @@
 -- ========== НАСТРОЙКА ЛИНИЙ ==========
 local Levels = {
     { level = 826.38, color = RGB(255, 0, 0), date_start = 20260817, date_end = 20270818 },
-    { level = 1288.0, color = RGB(0, 200, 0), date_start = 20260925, date_end = 20261023 }, -- auto sid=1091628-1
-    { level = 860.8, color = RGB(255, 0, 0), date_start = 20260925, date_end = 20261023 }, -- auto sid=1091628-1
-    { level = 1300.0, color = RGB(0, 200, 0), date_start = 20260928, date_end = 20270928 }, -- auto sid=1091728-5
     { level = 909.18, color = RGB(255, 0, 0), date_start = 20260928, date_end = 20270928 }, -- auto sid=1091728-5 стоп_правило_90%
-    { level = 1010.2, color = RGB(0, 200, 0), date_start = 20260928, date_end = 20270928 }, -- auto sid=1091729-2 расчёт_из_0.0%
+    { level = 1183.5, color = RGB(255, 0, 0), date_start = 20261105, date_end = 20271106 }, -- auto sid=3013-1 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
