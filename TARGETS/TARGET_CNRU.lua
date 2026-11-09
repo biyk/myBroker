@@ -8,17 +8,13 @@
 local Levels = {
     { level = 1006, color = RGB(0, 200, 0),   date_start = 20260525, date_end = 20270521 },
     { level = 571.86, color = RGB(255, 0, 0),   date_start = 20260525, date_end = 20270521 },
-    { level = 850, color = RGB(0, 200, 0),   date_start = 20260525, date_end = 20270526 },
     { level = 572.58, color = RGB(255, 0, 0),   date_start = 20260525, date_end = 20270526 },
-    { level = 770, color = RGB(0, 200, 0),  date_start = 20260806, date_end = 20270806 },
     -- Примеры дополнительных линий:
     -- { level = 300.0, color = RGB(0, 0, 255) },  -- без ограничений по дате
     -- { level = 280.0, color = RGB(255, 255, 0), date_start = 20260401 }, -- с началом, без конца
-    { level = 831.74, color = RGB(0, 200, 0), date_start = 20260820, date_end = 20270820 }, -- auto sid=1091352-1
-    { level = 740.0, color = RGB(0, 200, 0), date_start = 20260819, date_end = 20270819 }, -- auto sid=1091339-3
-    { level = 800.0, color = RGB(0, 200, 0), date_start = 20260924, date_end = 20270919 }, -- auto sid=1091540-1
-    { level = 592.92, color = RGB(255, 0, 0), date_start = 20260928, date_end = 20270928 }, -- auto sid=1091684-1 стоп_правило_90%
     { level = 599.94, color = RGB(255, 0, 0), date_start = 20261015, date_end = 20271011 }, -- auto sid=2930-3 стоп_правило_90%
+    { level = 993.05, color = RGB(0, 200, 0), date_start = 20261107, date_end = 20271107 }, -- auto sid=3016-1
+    { level = 830.7, color = RGB(255, 0, 0), date_start = 20261107, date_end = 20271107 }, -- auto sid=3016-1 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
