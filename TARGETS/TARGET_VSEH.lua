@@ -6,13 +6,13 @@
 
 -- ========== НАСТРОЙКА ЛИНИЙ ==========
 local Levels = {
-    { level = 56, color = RGB(0, 200, 0),     date_start = 20260527, date_end = 20270528 },
     { level = 64.23, color = RGB(255, 0, 0),  date_start = 20260527, date_end = 20270528 },
-    { level = 85, color = RGB(0, 200, 0),    date_start = 20260605, date_end = 20270605 },
     { level = 63.79, color = RGB(255, 0, 0),  date_start = 20260605, date_end = 20270605 },
     -- Примеры дополнительных линий:
     -- { level = 300.0, color = RGB(0, 0, 255) },  -- без ограничений по дате
     -- { level = 280.0, color = RGB(255, 255, 0), date_start = 20260401 }, -- с началом, без конца
+    { level = 97.2, color = RGB(0, 200, 0), date_start = 20261117, date_end = 20271118 }, -- auto sid=3071-2
+    { level = 83.7, color = RGB(255, 0, 0), date_start = 20261117, date_end = 20271118 }, -- auto sid=3071-2 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
