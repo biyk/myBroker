@@ -17,8 +17,8 @@ local Levels = {
     -- Примеры дополнительных линий:
     -- { level = 300.0, color = RGB(0, 0, 255) },  -- без ограничений по дате
     -- { level = 280.0, color = RGB(255, 255, 0), date_start = 20260401 }, -- с началом, без конца
-    { level = 109.65, color = RGB(0, 200, 0), date_start = 20261124, date_end = 20271125 }, -- auto sid=3117-1
-    { level = 92.63, color = RGB(255, 0, 0), date_start = 20261124, date_end = 20271125 }, -- auto sid=3117-1 стоп_правило_90%
+    { level = 125.0, color = RGB(0, 200, 0), date_start = 20261125, date_end = 20271126 }, -- auto sid=3122-1
+    { level = 92.28, color = RGB(255, 0, 0), date_start = 20261125, date_end = 20271126 }, -- auto sid=3122-1 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========

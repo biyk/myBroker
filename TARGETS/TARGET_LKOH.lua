@@ -9,13 +9,12 @@ local Levels = {
     { level = 4188.47, color = RGB(255, 0, 0), date_start = 20260610, date_end = 20270611 },
     { level = 5845.4, color = RGB(255, 0, 0), date_start = 20260928, date_end = 20270929 }, -- auto sid=стоп_правило_110%
     { level = 6400.0, color = RGB(0, 200, 0), date_start = 20260930, date_end = 20270930 }, -- auto sid=2868-1
-    { level = 4999.05, color = RGB(255, 0, 0), date_start = 20260930, date_end = 20270930 }, -- auto sid=2868-1 стоп_правило_90%
     { level = 5507.1, color = RGB(255, 0, 0), date_start = 20261024, date_end = 20271024 }, -- auto sid=2964-1 стоп_правило_90%
-    { level = 5682.0, color = RGB(255, 0, 0), date_start = 20261027, date_end = 20261125 }, -- auto sid=2977-1
     { level = 6500.0, color = RGB(0, 200, 0), date_start = 20261105, date_end = 20271105 }, -- auto sid=3005-1
     { level = 5395.95, color = RGB(255, 0, 0), date_start = 20261105, date_end = 20271105 }, -- auto sid=3005-1 стоп_правило_90%
     { level = 6800.0, color = RGB(0, 200, 0), date_start = 20261113, date_end = 20271113 }, -- auto sid=3061-1
     { level = 5430.15, color = RGB(255, 0, 0), date_start = 20261113, date_end = 20271113 }, -- auto sid=3061-1 стоп_правило_90%
+    { level = 5314.5, color = RGB(255, 0, 0), date_start = 20261125, date_end = 20271126 }, -- auto sid=3120-1 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
