@@ -17,8 +17,8 @@ local Levels = {
     { level = 79.9, color = RGB(0, 200, 0), date_start = 20261112, date_end = 20271112 }, -- auto sid=3051-1
     { level = 68.92, color = RGB(255, 0, 0), date_start = 20261112, date_end = 20271112 }, -- auto sid=3051-1 стоп_правило_90%
     { level = 72.94, color = RGB(255, 0, 0), date_start = 20261112, date_end = 20261210 }, -- auto sid=3051-3
-    { level = 97.5, color = RGB(0, 200, 0), date_start = 20261118, date_end = 20271118 }, -- auto sid=3081-2
-    { level = 68.58, color = RGB(255, 0, 0), date_start = 20261118, date_end = 20271118 }, -- auto sid=3081-2 стоп_правило_90%
+    { level = 66.26, color = RGB(0, 200, 0), date_start = 20261130, date_end = 20271126 }, -- auto sid=3140-4 прогноз_на_год
+    { level = 59.63, color = RGB(255, 0, 0), date_start = 20261130, date_end = 20271126 }, -- auto sid=3140-4 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
