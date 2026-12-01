@@ -1559,7 +1559,7 @@ def _interesting_bonds_report():
         if secid:
             info = bc.fetch_bond_coupon(secid, cache)
             if info:
-                dates, _mat, _fv = bc.compute_coupon_dates(info, today)
+                dates, _mat, _fv, _est = bc.coupon_schedule(secid, info, today)
                 upcoming = [d for d, v in dates if d >= today]
                 if upcoming:
                     nearest = str(min(upcoming))

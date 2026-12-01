@@ -27,6 +27,8 @@ def curl_get_bond(url, proxy=False, timeout=20):
 BONDS_FILE = "bonds.txt"
 BOND_CACHE = "temp/bond_map.json"
 CACHE_TTL_DAYS = 1
+BONDIZATION_CACHE = "temp/bondization_cache.json"
+BONDIZATION_TTL_DAYS = 7
 
 def parse_bonds_txt():
     result = []
@@ -146,6 +148,111 @@ def fetch_bond_coupon(secid, cache):
     result["_ts"] = datetime.now().timestamp()
     cache[secid] = result
     return result
+
+def _iso_date(value):
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_float(value):
+    try:
+        return float(value) if value not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _load_bondization_cache():
+    try:
+        with open(BONDIZATION_CACHE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_bondization_cache(cache):
+    try:
+        os.makedirs(os.path.dirname(BONDIZATION_CACHE), exist_ok=True)
+        with open(BONDIZATION_CACHE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def fetch_bondization_coupons(secid):
+    """Расписание купонов из /securities/<SECID>/bondization.json:
+    [(date, value|None)]. None — купон периода ещё не определён (флоатеры/ОФЗ-ПК).
+    Кэш temp/bondization_cache.json (TTL BONDIZATION_TTL_DAYS)."""
+    cache = _load_bondization_cache()
+    hit = cache.get(secid)
+    now_ts = datetime.now().timestamp()
+    if isinstance(hit, dict) and hit.get("coupons") is not None:
+        if now_ts - float(hit.get("_ts") or 0) < BONDIZATION_TTL_DAYS * 86400:
+            return [(_iso_date(d), v) for d, v in hit["coupons"] if _iso_date(d)]
+
+    url = (f"https://iss.moex.com/iss/securities/{secid}/bondization.json"
+           "?iss.meta=off&iss.only=coupons")
+    data = curl_get_bond(url)
+    if not data:
+        data = curl_get_bond(url, proxy=True)
+    if not data:
+        return []
+    block = data.get("coupons") or {}
+    cols = block.get("columns") or []
+    rows = block.get("data") or []
+    out = []
+    for row in rows:
+        rec = dict(zip(cols, row))
+        d = _iso_date(rec.get("coupondate"))
+        if not d:
+            continue
+        v = rec.get("value")
+        out.append((d, _to_float(v) if v not in (None, "") else None))
+    out.sort(key=lambda x: x[0])
+    if out:  # пустое расписание не кэшируем — на следующем прогоне попробуем снова
+        cache[secid] = {"_ts": now_ts, "coupons": [[d.isoformat(), v] for d, v in out]}
+        _save_bondization_cache(cache)
+    return out
+
+
+def coupon_dates_from_bondization(secid):
+    """Запасной путь, когда в блоке securities COUPONVALUE=0 (флоатеры/ОФЗ-ПК):
+    расписание берём из bondization, неизвестные будущие купоны оцениваем
+    последним известным значением. Возвращает (dates, estimated_dates)."""
+    raw = fetch_bondization_coupons(secid)
+    if not raw:
+        return [], set()
+    last = None
+    dates, estimated = [], set()
+    for d, v in raw:
+        if v is not None:
+            last = v
+            dates.append((d, v))
+        elif last is not None:
+            dates.append((d, last))
+            estimated.add(d)
+    return dates, estimated
+
+
+def coupon_schedule(secid, info, date_from=None):
+    """Единая точка для купонов: (dates, mat_date, face_value, estimated_dates).
+
+    Основной путь — compute_coupon_dates (COUPONVALUE из securities). Если там
+    COUPONVALUE=0/пусто — расписание из bondization; неизвестные будущие купоны
+    (value=None) оцениваются последним известным значением и попадают в
+    estimated_dates."""
+    dates, mat_date, face_value = compute_coupon_dates(info, date_from)
+    if dates:
+        return dates, mat_date, face_value, set()
+    dates, estimated = coupon_dates_from_bondization(secid)
+    if not dates:
+        return [], mat_date, face_value, set()
+    mat_date = _iso_date(info.get("MATDATE"))
+    face_value = _to_float(info.get("FACEVALUE"))
+    return dates, mat_date, face_value, estimated
+
 
 def compute_coupon_dates(info, date_from=None):
     val = info.get("COUPONVALUE")
@@ -268,22 +375,17 @@ def main():
         if not info:
             skipped["no_data"] += 1
             continue
-        coupon_val = info.get("COUPONVALUE")
-        try:
-            coupon_val = float(coupon_val) if coupon_val else 0
-        except (TypeError, ValueError):
-            coupon_val = 0
-        if coupon_val == 0:
+        sname = info.get("SHORTNAME", name)
+        dates, mat_date, face_value, estimated = coupon_schedule(secid, info, date_from)
+        if not dates:
             skipped["zero_coupon"] += 1
             continue
-        sname = info.get("SHORTNAME", name)
-        dates, mat_date, face_value = compute_coupon_dates(info, date_from)
         period_total = 0
         period_payments = []
         for d, v in dates:
             if date_from <= d <= date_to:
                 payment = round(v * position, 2)
-                label = "Купон"
+                label = "Купон (оценка)" if d in estimated else "Купон"
                 if mat_date and d == mat_date and face_value:
                     fv_payment = round(face_value * position, 2)
                     payment += fv_payment
@@ -319,10 +421,10 @@ def main():
         print(f"  {sname}{pct_str}")
         print(f"    ISIN: {isin}  |  Позиция: {position} шт.")
         for d, p, label in payments:
-            if label == "Купон":
-                print(f"      {d} — {p:,.2f} ₽")
-            else:
-                print(f"      {d} — {p:,.2f} ₽  ({label})")
+            note = {"Купон (оценка)": "оценка", "Купон + Погашение": "купон + погашение",
+                    "Погашение": "погашение"}.get(label)
+            suffix = f"  ({note})" if note else ""
+            print(f"      {d} — {p:,.2f} ₽{suffix}")
         print(f"    Итого: {total:,.2f} ₽")
         print()
     print("=" * 70)
@@ -332,7 +434,7 @@ def main():
         if skipped["not_found"]:
             parts.append(f"{skipped['not_found']} не найдены на MOEX")
         if skipped["zero_coupon"]:
-            parts.append(f"{skipped['zero_coupon']} с купоном 0")
+            parts.append(f"{skipped['zero_coupon']} без расписания купонов")
         if skipped["no_data"]:
             parts.append(f"{skipped['no_data']} без данных")
         print(f"  Пропущено: {', '.join(parts)}")

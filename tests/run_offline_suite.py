@@ -21,6 +21,7 @@ OFFLINE = [
     "tests/test_working_commit.py",
     "tests/test_produce_phase.py",
     "tests/test_final_phase.py",
+    "tests/test_coupon_schedule.py",
     "tests/test_lm_wait_slot.py",
     "tests/test_slot_leak.py",
     "tests/test_llm_stream.py",

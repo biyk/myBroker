@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.bond_coupons import (
     parse_bonds_txt, load_bond_map, find_secid,
     load_coupon_cache, save_coupon_cache, fetch_bond_coupon,
-    compute_coupon_dates,
+    coupon_schedule,
 )
 
 
@@ -77,7 +77,7 @@ def collect_payments(months_ahead=12):
         if not info:
             skipped.append((name, "нет данных MOEX"))
             continue
-        dates, mat_date, face_value = compute_coupon_dates(info)
+        dates, mat_date, face_value, estimated = coupon_schedule(secid, info)
         if not dates:
             skipped.append((name, "нет купонов"))
             continue
@@ -96,6 +96,7 @@ def collect_payments(months_ahead=12):
                 "isin": isin,
                 "amount": amount,
                 "kind": kind,
+                "est": d in estimated,
             })
 
     save_coupon_cache(cache)
@@ -317,7 +318,7 @@ function render(from, to) {
       "<td>" + e.date.split("-").reverse().join(".") + "</td>" +
       "<td>" + e.name + "</td>" +
       '<td class="num">' + fmt(e.amount) + "</td>" +
-      "<td" + cls + ">" + e.kind + "</td>";
+      "<td" + cls + ">" + e.kind + (e.est ? " · оценка" : "") + "</td>";
     tbody.appendChild(tr);
   }
 
