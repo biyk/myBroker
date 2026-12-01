@@ -1365,6 +1365,15 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
     stop_color = targets.RED if direction == "long" else targets.GREEN
 
     entries, how = [], []
+    forecast = target is None and pct is None and stop is None and price is not None
+    if forecast:
+        # Дизайн «Числа, которых нет в источнике, считаются сами» (strategy.md §1.0):
+        # в источнике нет ни одного числа (только взгляд/объёмы/новость) — вместо пропуска
+        # сигнала в TARGETS пишем ПРОГНОЗ на год от даты новости: таргет прогноза = текущая
+        # цена, стоп — по правилу владельца, горизонт — год от даты новости (`_dates`
+        # без горизонта считает 365 дней).
+        entries.append((price, tgt_color, ds, de, f"{sid} прогноз_на_год"))
+        how.append(f"таргет {price} прогноз_на_год от даты новости {s.get('date')}")
     if target is not None:
         entries.append((target, tgt_color, ds, de, sid))
         how.append(f"таргет {target} из источника")
@@ -1375,7 +1384,7 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
     if stop is not None:
         entries.append((stop, stop_color, ds, de, sid))
         how.append(f"стоп {stop} из источника")
-    elif target is not None or pct is not None:
+    elif target is not None or pct is not None or forecast:
         # стоп по правилу владельца — то же, что делает check_signal.py: если автор сигнала
         # числа не назвал, защитный уровень считаем от цены (лонг 90%, шорт 110%) и помечаем
         # в файле, что это правило, а не цитата
@@ -1425,8 +1434,8 @@ def _process_signal(idx, total, s, prev_ticker, sell_out=None):
         if sell_out is not None:
             sell_out.append({"ticker": ticker, "name": name, "price": price,
                              "breached": list(rules["breached"]), "sid": sid})
-    _plate(name, ticker, target, stop, price, s.get("date"), in_portfolio(ticker), added,
-           flag, "; ".join(how))
+    _plate(name, ticker, price if forecast else target, stop, price, s.get("date"),
+           in_portfolio(ticker), added, flag, "; ".join(how))
     runlog.event("target_written", stage="final", outcome="done", ticker=ticker, name=name,
                  price=price, direction=direction, levels=entries, added=len(added),
                  how="; ".join(how), swept=rules["swept"], closed=rules["closed"],

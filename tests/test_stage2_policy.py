@@ -112,8 +112,11 @@ check("линия помечена sid", lv.get(120.0, {}).get("auto") == "1-1",
 check("непроверенный не попал в TARGETS", not levels_of("SVCB"))
 check("непроверенный получил статус unverified",
       by_sid["2-1"]["status"] == "unverified", by_sid["2-1"]["status"])
-check("сигнал без чисел → done и пустой файл",
-      by_sid["3-1"]["status"] == "done" and not levels_of("BELU"))
+check("сигнал без чисел → done, прогноз на год от даты новости записан",
+      by_sid["3-1"]["status"] == "done"
+      and {p["level"]: p["color"] for p in levels_of("BELU")} == {100.0: stages.targets.GREEN,
+                                                                  90.0: stages.targets.RED},
+      [p for p in levels_of("BELU")])
 check("«Золото» → unresolved (не UGLD)", by_sid["4-1"]["status"] == "unresolved",
       by_sid["4-1"]["status"])
 check("файл TARGET_GOLD.lua не создан",
@@ -126,7 +129,8 @@ check("стоп-строка '94.8-95.6' проигнорирована, тар�
 m = metrics
 check("метрика stops_by_owner_rule", m.get("stops_by_owner_rule") >= 1,
       m.get("stops_by_owner_rule"))
-check("метрика signals_without_levels", m.get("signals_without_levels") >= 1)
+check("метрика signals_without_levels не выросла (BELU получил прогноз, не пропуск)",
+      m.get("signals_without_levels") == 0, m.get("signals_without_levels"))
 check("метрика unverified_not_applied", m.get("unverified_not_applied") >= 1)
 check("ни одного stage2_signal_errors", m.get("stage2_signal_errors") == 0,
       m.get("stage2_signal_errors"))
