@@ -53,6 +53,7 @@ python tests/test_stage2_policy.py     # TARGETS policies incl. no-numbers → f
 - Images >800px → LM Studio HTTP 500 (no fallback). Images down to `IMG_MAX_DIM=1000`.
 - PDF: text layer first; vision only if layer absent/invalid (encrypted / too few chars / low good-ratio).
 - Telegram: PROXY first (15s), direct fallback (5s).
+- Bonds: `coupon_schedule()` = `COUPONVALUE` from securities, else `bondization.json` (floaters/OFZ-PK, cached `temp/bondization_cache.json` 7d); unknown future coupons estimated from last known and marked «оценка».
 
 ## Skills
 - `signal-processing` (ticker/check), `telegram-poller` («запусти анализ»), `chat-export` (ПУТЬ), `bond-check` (облигации), `targets-manager` (TARGETS files). Load when triggered.
