@@ -11,7 +11,7 @@ sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 load_env()
 
 def curl_get_bond(url, proxy=False, timeout=20):
-    cmd = ["curl.exe", "-s", "--connect-timeout", "15", "--max-time", str(timeout)]
+    cmd = ["curl.exe", "-sk", "--connect-timeout", "15", "--max-time", str(timeout)]
     if proxy:
         p = os.getenv("PROXY")
         if p:
@@ -58,7 +58,9 @@ def fetch_bond_list():
     if not data:
         data = curl_get_bond(url, proxy=True)
     if not data:
-        return []
+        # НЕ пустой список: пустой mapping {} — иначе кэш bond_map заполнится
+        # списком и find_secid (bond_map.items()) падал с AttributeError.
+        return {}
     rows = data.get("securities", {}).get("data", [])
     mapping = {}
     for r in rows:
@@ -74,7 +76,11 @@ def load_bond_map():
         age = datetime.now().timestamp() - mtime
         if age < CACHE_TTL_DAYS * 86400:
             with open(BOND_CACHE, encoding="utf-8") as f:
-                return json.load(f)
+                cached = json.load(f)
+            # кэш могли записать список/мусор — отдаём только dict
+            if isinstance(cached, dict):
+                return cached
+            return {}
     mapping = fetch_bond_list()
     os.makedirs("temp", exist_ok=True)
     with open(BOND_CACHE, "w", encoding="utf-8") as f:

@@ -19,7 +19,7 @@ def load_env():
             os.environ[key.strip()] = val.strip().strip('"').strip("'")
 
 def curl_get(url, proxy=False, timeout=20):
-    cmd = ["curl.exe", "-s", "--connect-timeout", "15", "--max-time", str(timeout)]
+    cmd = ["curl.exe", "-sk", "--connect-timeout", "15", "--max-time", str(timeout)]
     if proxy:
         proxy_url = os.getenv("PROXY")
         if proxy_url:

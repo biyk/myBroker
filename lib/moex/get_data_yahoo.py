@@ -5,7 +5,7 @@ from lib.moex.helpers import load_env, print_result
 
 def fetch_price(ticker):
     proxy = os.getenv("PROXY")
-    cmd = ["curl.exe", "-s", "--connect-timeout", "15", "--max-time", "20"]
+    cmd = ["curl.exe", "-sk", "--connect-timeout", "15", "--max-time", "20"]
     cmd += ["-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"]
     if proxy:
         cmd += ["--socks5", proxy.replace("socks5://", "")]
