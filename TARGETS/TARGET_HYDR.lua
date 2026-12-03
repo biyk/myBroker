@@ -13,6 +13,8 @@ local Levels = {
     { level = 0.51, color = RGB(255, 0, 0), date_start = 20261130, date_end = 20271126 }, -- auto sid=3138-5 прогноз_на_год
     { level = 0.56, color = RGB(0, 200, 0), date_start = 20261130, date_end = 20271126 }, -- auto sid=3138-5 стоп_правило_110%
     { level = 0.56, color = RGB(255, 0, 0), date_start = 20261130, date_end = 20271201 }, -- auto sid=стоп_правило_110%
+    { level = 0.65, color = RGB(0, 200, 0), date_start = 20261202, date_end = 20271128 }, -- auto sid=3157-2
+    { level = 0.44, color = RGB(255, 0, 0), date_start = 20261202, date_end = 20271128 }, -- auto sid=3157-2 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
