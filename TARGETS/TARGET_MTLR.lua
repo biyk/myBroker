@@ -12,13 +12,13 @@ local Levels = {
     -- Примеры дополнительных линий:
     -- { level = 300.0, color = RGB(0, 0, 255) },  -- без ограничений по дате
     -- { level = 280.0, color = RGB(255, 255, 0), date_start = 20260401 }, -- с началом, без конца
-    { level = 51.42, color = RGB(0, 200, 0), date_start = 20260925, date_end = 20270925 }, -- auto sid=1091578-4
     { level = 35.81, color = RGB(255, 0, 0), date_start = 20260925, date_end = 20270925 }, -- auto sid=1091578-4 стоп_правило_90%
-    { level = 35.0, color = RGB(255, 0, 0), date_start = 20260928, date_end = 20270928 }, -- auto sid=1091688-1
     { level = 43.77, color = RGB(0, 200, 0), date_start = 20260928, date_end = 20270928 }, -- auto sid=1091688-1 стоп_правило_110%
     { level = 45.54, color = RGB(0, 200, 0), date_start = 20261006, date_end = 20271001 }, -- auto sid=2896-9 стоп_правило_110%
     { level = 37.82, color = RGB(255, 0, 0), date_start = 20261130, date_end = 20271126 }, -- auto sid=3140-6 прогноз_на_год
     { level = 41.6, color = RGB(0, 200, 0), date_start = 20261130, date_end = 20271126 }, -- auto sid=3140-6 стоп_правило_110%
+    { level = 37.19, color = RGB(255, 0, 0), date_start = 20261213, date_end = 20271214 }, -- auto sid=3182-4 прогноз_на_год
+    { level = 40.91, color = RGB(0, 200, 0), date_start = 20261213, date_end = 20271214 }, -- auto sid=3182-4 стоп_правило_110%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========

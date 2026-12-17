@@ -13,12 +13,12 @@ local Levels = {
     -- Примеры дополнительных линий:
     -- { level = 300.0, color = RGB(0, 0, 255) },  -- без ограничений по дате
     -- { level = 280.0, color = RGB(255, 255, 0), date_start = 20260401 }, -- с началом, без конца
-    { level = 340.0, color = RGB(0, 200, 0), date_start = 20261110, date_end = 20271105 }, -- auto sid=3037-1
     { level = 296.66, color = RGB(0, 200, 0), date_start = 20261120, date_end = 20261218 }, -- auto sid=3092-1
     { level = 266.5, color = RGB(255, 0, 0), date_start = 20261120, date_end = 20261218 }, -- auto sid=3092-1
-    { level = 252.59, color = RGB(255, 0, 0), date_start = 20261122, date_end = 20271122 }, -- auto sid=3097-3 стоп_правило_90%
-    { level = 375.0, color = RGB(0, 200, 0), date_start = 20261125, date_end = 20271121 }, -- auto sid=3123-1
-    { level = 252.65, color = RGB(255, 0, 0), date_start = 20261125, date_end = 20271121 }, -- auto sid=3123-1 стоп_правило_90%
+    { level = 301.4, color = RGB(0, 200, 0), date_start = 20261215, date_end = 20270112 }, -- auto sid=3199-1
+    { level = 262.82, color = RGB(255, 0, 0), date_start = 20261215, date_end = 20270112 }, -- auto sid=3199-1
+    { level = 279.36, color = RGB(0, 200, 0), date_start = 20261215, date_end = 20271211 }, -- auto sid=3208-1 прогноз_на_год
+    { level = 251.42, color = RGB(255, 0, 0), date_start = 20261215, date_end = 20271211 }, -- auto sid=3208-1 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========

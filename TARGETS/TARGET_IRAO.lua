@@ -12,12 +12,13 @@ local Levels = {
     { level = 2.86, color = RGB(0, 200, 0), date_start = 20260818, date_end = 20270813 }, -- auto sid=1091309-1
     { level = 2.05, color = RGB(255, 0, 0), date_start = 20260818, date_end = 20270813 },
     { level = 3.13, color = RGB(0, 200, 0), date_start = 20260819, date_end = 20270819 }, -- auto sid=1091336-3
-    { level = 2.09, color = RGB(255, 0, 0), date_start = 20260819, date_end = 20270819 }, -- auto sid=1091336-3 стоп_правило_90%
-    { level = 2.96, color = RGB(0, 200, 0), date_start = 20261109, date_end = 20261207 }, -- auto sid=3018-1
-    { level = 2.65, color = RGB(255, 0, 0), date_start = 20261109, date_end = 20261207 }, -- auto sid=3018-1
     { level = 3.64, color = RGB(0, 200, 0), date_start = 20261110, date_end = 20271111 }, -- auto sid=3039-5
     { level = 2.46, color = RGB(255, 0, 0), date_start = 20261110, date_end = 20271111 }, -- auto sid=3039-5 стоп_правило_90%
     { level = 2.11, color = RGB(255, 0, 0), date_start = 20261130, date_end = 20271126 }, -- auto sid=3138-4 стоп_правило_90%
+    { level = 2.12, color = RGB(255, 0, 0), date_start = 20261208, date_end = 20270105 }, -- auto sid=3173-1
+    { level = 2.41, color = RGB(0, 200, 0), date_start = 20261208, date_end = 20270105 }, -- auto sid=3173-1
+    { level = 2.96, color = RGB(0, 200, 0), date_start = 20261215, date_end = 20271216 }, -- auto sid=3210-3
+    { level = 2.1, color = RGB(255, 0, 0), date_start = 20261215, date_end = 20271216 }, -- auto sid=3210-3 стоп_правило_90%
 }
 
 -- ========== ВЫЧИСЛЕНИЕ КОНЕЧНЫХ ДАТ ==========
